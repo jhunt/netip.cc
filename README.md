@@ -268,6 +268,44 @@ they can be run independently; all require `dig` on your `PATH`.
 [afl]: https://github.com/google/AFL
 
 
+Limitations and non-goals
+-------------------------
+
+`netip` is a deliberately minimal, special-purpose authoritative server,
+not a general-purpose nameserver. It implements the slice of the DNS
+protocol its job requires and takes some documented shortcuts. If you
+need a fully [RFC 1035][rfc1035]-conformant authority, use one of the many
+general nameservers instead. Known deviations:
+
+- **UDP only — no TCP.** [RFC 7766][rfc7766] makes TCP mandatory for
+  authoritative servers; `netip` does not listen on TCP. If a reply would
+  exceed the 512-octet UDP limit, `netip` now returns a truncated response
+  with the `TC` bit set (the correct signal to retry over TCP) rather than
+  dropping the query — but since there is no TCP listener, that retry will
+  not find one here.
+- **No EDNS0** ([RFC 6891][rfc6891]). `OPT` records in the additional
+  section are ignored, and responses never include one.
+- **Limited record and class coverage.** Only `IN` class is served, and
+  only the `A`/`AAAA`/`SOA`/`NS`/`TXT` types described above. An `IN`
+  query for any other type (e.g. `MX`, `SRV`, `CAA`, `ANY`) against an
+  in-zone name is answered as `NODATA` (`NOERROR`, no answer, with the SOA
+  in the authority section); other classes are `REFUSED`.
+- **No zone transfer** (`AXFR`/`IXFR`) and no secondaries — the SOA
+  `REFRESH`/`RETRY`/`EXPIRE`/`MINIMUM` timers are placeholders (all equal
+  to the record TTL) and are not meant for replication.
+- **The query's `RD` bit is not echoed** into the response, and an
+  unsupported `OPCODE` is answered `REFUSED` rather than `NOTIMP`.
+
+Negative answers (`NXDOMAIN` and `NODATA`) do carry the zone `SOA` in
+their authority section, so they are negatively cacheable per
+[RFC 2308][rfc2308].
+
+[rfc1035]: https://www.rfc-editor.org/rfc/rfc1035
+[rfc2308]: https://www.rfc-editor.org/rfc/rfc2308
+[rfc6891]: https://www.rfc-editor.org/rfc/rfc6891
+[rfc7766]: https://www.rfc-editor.org/rfc/rfc7766
+
+
 License
 -------
 

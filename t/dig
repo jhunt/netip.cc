@@ -1,23 +1,95 @@
 #!/bin/bash
+#
+# t/dig - functional tests against a live netip server, using full dig
+# output (not +short) so we can assert the response *class*, not just the
+# answer data:
+#
+#   NOERROR  - a positive answer; $5 is the expected ANSWER-section RDATA
+#   NODATA   - NOERROR, zero answers, SOA in the authority section (the
+#              name exists in-zone but has no record of this type)
+#   NXDOMAIN - NXDOMAIN, zero answers, SOA in the authority section (an
+#              in-zone name that does not exist)
+#   REFUSED  - REFUSED, no authority (out-of-zone, or a class we don't serve)
+#
+# NODATA/NXDOMAIN also assert the AA (authoritative) bit and that the SOA
+# rides along in the authority section, so the answer is negatively
+# cacheable (RFC 2308).  Set DEBUG=1 to print each passing assertion.
 
 NETIP_HOST=127.0.0.1
 NETIP_PORT=5553
 NETIP_SERIAL=12345678
 RC=0
 
-check() {
-  local type=$1
-  local class=$2
-  local name=$3
-  local want=$4
+RESPONSE=   # full dig output for the most recent query
 
-  got=$(dig -p ${NETIP_PORT} +short ${type} ${class} ${name} @${NETIP_HOST})
-  if [[ $got != $want ]]; then
-    echo "FAIL - $type $class $name did not resolve to $want (got '$got')"
-    RC=1
-  elif [[ -n $DEBUG ]]; then
-    echo "ok $type $class $name -> $want"
-  fi
+# --- issue a query, capturing the full (non-+short) response --------------
+ask() {
+  local class=$1 type=$2 name=$3
+  RESPONSE=$(dig -p ${NETIP_PORT} +norecurse +time=2 +tries=2 \
+                 ${class} ${type} ${name} @${NETIP_HOST} 2>&1)
+}
+
+# --- accessors that parse $RESPONSE ---------------------------------------
+resp_status()  { grep -oE 'status: [A-Z]+' <<<"$RESPONSE" | head -1 | awk '{print $2}'; }
+resp_ancount() { grep -oE 'ANSWER: [0-9]+' <<<"$RESPONSE" | head -1 | awk '{print $2}'; }
+resp_aa()      { grep -qE '^;; flags:[^;]* aa' <<<"$RESPONSE"; }
+
+# RDATA of each ANSWER-section record (fields 5..NF), one record per line
+resp_answer() {
+  awk '
+    /^;; ANSWER SECTION:/ { s=1; next }
+    s && NF==0            { s=0 }
+    s && /^[^;]/          { r=$5; for (i=6;i<=NF;i++) r=r" "$i; print r }
+  ' <<<"$RESPONSE"
+}
+
+# count of SOA records in the AUTHORITY section
+resp_authority_soa() {
+  awk '
+    /^;; AUTHORITY SECTION:/   { s=1; next }
+    s && NF==0                 { s=0 }
+    s && /^[^;]/ && $4=="SOA"  { c++ }
+    END { print c+0 }
+  ' <<<"$RESPONSE"
+}
+
+# --- assertion helpers ----------------------------------------------------
+fail() { echo "FAIL - $1"; RC=1; }
+pass() { [[ -n $DEBUG ]] && echo "ok - $1"; return 0; }
+eq()   { if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1: got '$2', wanted '$3'"; fi; }
+
+# check CLASS TYPE NAME STATUS [ANSWER]
+check() {
+  local class=$1 type=$2 name=$3 status=$4 answer=$5
+  local tag="$class $type $name"
+  ask "$class" "$type" "$name"
+
+  case $status in
+  NOERROR)
+    eq  "$tag status"        "$(resp_status)"         NOERROR
+    eq  "$tag answer"        "$(resp_answer)"         "$answer"
+    resp_aa && pass "$tag aa" || fail "$tag: expected authoritative (aa) answer"
+    ;;
+  NODATA)
+    eq  "$tag status"        "$(resp_status)"         NOERROR
+    eq  "$tag answer-count"  "$(resp_ancount)"        0
+    eq  "$tag authority SOA" "$(resp_authority_soa)"  1
+    resp_aa && pass "$tag aa" || fail "$tag: expected authoritative (aa) NODATA"
+    ;;
+  NXDOMAIN)
+    eq  "$tag status"        "$(resp_status)"         NXDOMAIN
+    eq  "$tag answer-count"  "$(resp_ancount)"        0
+    eq  "$tag authority SOA" "$(resp_authority_soa)"  1
+    resp_aa && pass "$tag aa" || fail "$tag: expected authoritative (aa) NXDOMAIN"
+    ;;
+  REFUSED)
+    eq  "$tag status"        "$(resp_status)"         REFUSED
+    eq  "$tag authority SOA" "$(resp_authority_soa)"  0
+    ;;
+  *)
+    fail "$tag: test bug -- unknown expected status '$status'"
+    ;;
+  esac
 }
 
 # Serve two nameserver addresses so that ns1/ns2 are a consistent,
@@ -26,32 +98,50 @@ check() {
         -n ${NETIP_HOST} -n ${NETIP_HOST} >/dev/null 2>&1 &
 NETIP_PID=$!
 
-check IN A 10.20.30.40.netip.cc 10.20.30.40
-check IN A a.10.20.30.40.netip.cc 10.20.30.40
-check IN A a.b.c.d.e.f.g.h.i.j.k.l.m.10.20.30.40.netip.cc 10.20.30.40
-check IN A api.system.10.244.0.34.netip.cc 10.244.0.34
+# the wildcard echo
+check IN A 10.20.30.40.netip.cc                           NOERROR 10.20.30.40
+check IN A a.10.20.30.40.netip.cc                         NOERROR 10.20.30.40
+check IN A a.b.c.d.e.f.g.h.i.j.k.l.m.10.20.30.40.netip.cc NOERROR 10.20.30.40
+check IN A api.system.10.244.0.34.netip.cc                NOERROR 10.244.0.34
 
-check IN A ns1.netip.cc  $NETIP_HOST
-check IN A ns2.netip.cc  $NETIP_HOST
-check IN A ns.netip.cc   ''
-check IN A ns0.netip.cc  ''
-check IN A ns3.netip.cc  ''
-check IN A ns10.netip.cc ''
+# ns1/ns2 specials resolve to the configured --ns addresses
+check IN A ns1.netip.cc  NOERROR ${NETIP_HOST}
+check IN A ns2.netip.cc  NOERROR ${NETIP_HOST}
 
-check IN A yahoo.com ''
-check IN A x.0.0.0.0.netip.cc ''
-check IN A x.255.255.255.255.netip.cc ''
-check IN A x.10.0.0.netip.cc '' # not enough octets
-check IN A x.10.0.0.799.netip.cc '' # hollywood ip
+# in-zone names that encode no valid address -> NXDOMAIN (+ SOA)
+check IN A ns.netip.cc                NXDOMAIN
+check IN A ns0.netip.cc               NXDOMAIN
+check IN A ns3.netip.cc               NXDOMAIN   # only two nameservers served
+check IN A ns10.netip.cc              NXDOMAIN
+check IN A x.0.0.0.0.netip.cc         NXDOMAIN
+check IN A x.255.255.255.255.netip.cc NXDOMAIN
+check IN A x.10.0.0.netip.cc          NXDOMAIN   # not enough octets
+check IN A x.10.0.0.799.netip.cc      NXDOMAIN   # octet out of range
 
-check IN SOA netip.cc           "ns1.netip.cc. hostmaster.netip.cc. ${NETIP_SERIAL} 300 300 300 300"
-check IN SOA x.netip.cc         "ns1.netip.cc. hostmaster.netip.cc. ${NETIP_SERIAL} 300 300 300 300"
-check IN SOA any.thing.netip.cc "ns1.netip.cc. hostmaster.netip.cc. ${NETIP_SERIAL} 300 300 300 300"
-check IN SOA netip.cc.bad ''
+# out-of-zone names: we are not authoritative -> REFUSED (no SOA)
+check IN A    yahoo.com  REFUSED
+check IN AAAA yahoo.com  REFUSED
+check IN MX   yahoo.com  REFUSED
 
-check IN NS netip.cc "$(echo ns1.netip.cc.
-                        echo ns2.netip.cc.)"
-check IN NS not.netip.cc.domain ''
+# an in-zone name with no record of the queried type -> NODATA (+ SOA)
+check IN AAAA 10.20.30.40.netip.cc  NODATA
+check IN MX   10.20.30.40.netip.cc  NODATA
+check IN MX   netip.cc              NODATA
+check IN SRV  netip.cc              NODATA
+check IN TXT  10.20.30.40.netip.cc  NODATA   # no --key, so not an ACME name
+
+# a class we do not serve -> REFUSED
+check CH TXT version.bind  REFUSED
+
+# SOA lives in the answer section for any in-zone name
+check IN SOA netip.cc           NOERROR "ns1.netip.cc. hostmaster.netip.cc. ${NETIP_SERIAL} 300 300 300 300"
+check IN SOA x.netip.cc         NOERROR "ns1.netip.cc. hostmaster.netip.cc. ${NETIP_SERIAL} 300 300 300 300"
+check IN SOA any.thing.netip.cc NOERROR "ns1.netip.cc. hostmaster.netip.cc. ${NETIP_SERIAL} 300 300 300 300"
+check IN SOA netip.cc.bad       REFUSED
+
+# NS answer section = the two NSDNAMEs (glue rides in ADDITIONAL)
+check IN NS netip.cc            NOERROR "$(printf 'ns1.netip.cc.\nns2.netip.cc.')"
+check IN NS not.netip.cc.domain REFUSED
 
 kill -TERM $NETIP_PID
 wait $NETIP_PID

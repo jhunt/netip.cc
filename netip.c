@@ -71,19 +71,21 @@
 
 /* Bits within the 16-bit DNS header "flags" word.  F_REPLY is the QR bit
    (this is a response, not a query); F_AA marks us as the authoritative
-   answer; the rest are RCODE values (0 = NOERROR, 3 = NXDOMAIN, 5 =
+   answer; F_TC marks the response as truncated (the client should retry
+   over TCP); the rest are RCODE values (0 = NOERROR, 3 = NXDOMAIN, 5 =
    REFUSED). */
 #define F_REPLY    0x8000
 #define F_AA       0x0400
+#define F_TC       0x0200
 #define F_NOERROR  0x0000
 #define F_NXDOMAIN 0x0003
 #define F_REFUSED  0x0005
 
-/* The two canned error replies we hand back for bad or unservable
-   queries: REFUSED (we won't touch it) and NXDOMAIN (authoritatively, no
-   such name). */
-#define REPLY_REFUSED  (F_REPLY |        F_REFUSED)
-#define REPLY_NXDOMAIN (F_REPLY | F_AA | F_NXDOMAIN)
+/* The canned REFUSED reply, for queries we won't service (bad packets,
+   out-of-zone names, unsupported classes).  NXDOMAIN and NODATA are not
+   canned here: they are built by reply_soa() so they can carry the zone
+   SOA in their authority section for negative caching (RFC 2308). */
+#define REPLY_REFUSED  (F_REPLY | F_REFUSED)
 
 /* QCLASS: we only ever speak IN (the Internet class). */
 #define Q_IN      0x01
@@ -937,13 +939,32 @@ msg_commit(msg_t *m)
  *********************************************************************/
 
 /*
- * Emit an SOA record for the zone.  When `ns` is set the record goes in
- * the authority (NS) section -- used as the negative-answer authority for
- * sub-names -- otherwise in the answer section.  MNAME/RNAME
+ * Build a truncated (TC=1) reply: just the header and the echoed
+ * question, with no records.  Used when a full answer would not fit in
+ * the 512-octet UDP limit; TC signals the client to retry over TCP.
+ * (netip does not serve TCP, but signalling TC is still correct and far
+ * better than silently dropping the query.) */
+static void
+reply_truncated(msg_t *m)
+{
+	msg_prep_reply(m, F_AA | F_TC);
+	msg_commit(m);
+}
+
+/*
+ * Emit the zone SOA record, serving three roles depending on the caller:
+ *
+ *   authority=0, rcode=F_NOERROR  -> a direct IN SOA answer (answer section)
+ *   authority=1, rcode=F_NOERROR  -> a NODATA reply (SOA in authority)
+ *   authority=1, rcode=F_NXDOMAIN -> an NXDOMAIN reply (SOA in authority)
+ *
+ * Putting the SOA in the authority section of negative answers is what
+ * lets resolvers negatively cache them (RFC 2308).  MNAME/RNAME
  * (ns1/hostmaster) and the zone apex are written as compression pointers
- * back to the queried name. */
+ * back to the queried name.  If the query is not within our zone we are
+ * not authoritative, so we REFUSE instead. */
 static int
-reply_soa(msg_t *m, name_t *query, name_t *tld, int ns)
+reply_soa(msg_t *m, name_t *query, name_t *tld, int authority, uint16_t rcode)
 {
 	ssize_t off;
 	uint16_t rdlength;
@@ -957,8 +978,8 @@ reply_soa(msg_t *m, name_t *query, name_t *tld, int ns)
 		return 0;
 	}
 
-	msg_prep_reply(m, F_AA);
-	if (ns) {
+	msg_prep_reply(m, F_AA | rcode);
+	if (authority) {
 		m->ns_count = htons(1);
 	} else {
 		m->an_count = htons(1);
@@ -1025,7 +1046,7 @@ reply_ns(msg_t *m, name_t *query, name_t *tld, ipv4_t *ns, int n)
 	}
 
 	if (off != 0)
-		return reply_soa(m, query, tld, 1);
+		return reply_soa(m, query, tld, 1, F_NOERROR);
 
 	msg_prep_reply(m, F_AA);
 	m->an_count = htons(n);
@@ -1075,19 +1096,15 @@ reply_ns(msg_t *m, name_t *query, name_t *tld, ipv4_t *ns, int n)
 }
 
 /*
- * Answer an IN AAAA query.  netip only speaks IPv4, so there is no
- * address to give; we return an empty, successful (NOERROR) reply with
- * zero answers -- the correct way to say "this name exists but has no
- * AAAA record" rather than NXDOMAIN. */
+ * Answer an IN AAAA query.  netip only speaks IPv4, so an in-zone name
+ * has no AAAA data: we return NODATA (NOERROR, no answers) with the zone
+ * SOA in the authority section so the empty result is negatively
+ * cacheable, rather than a bare empty answer.  Out-of-zone names are
+ * REFUSED by reply_soa(). */
 static int
-reply_aaaa(msg_t *m)
+reply_aaaa(msg_t *m, name_t *query, name_t *tld)
 {
-	msg_prep_reply(m, F_NOERROR);
-	m->qd_count = htons(1);
-	m->an_count = htons(0);
-	msg_commit(m);
-
-	return 0;
+	return reply_soa(m, query, tld, 1, F_NOERROR);
 }
 
 /*
@@ -1163,27 +1180,26 @@ reply_txt(msg_t *m, const char *txt)
 /*
  * Answer an IN TXT _acme-challenge query by looking the name up in the
  * challenge cache.  A hit serves the stored token as TXT; a miss is an
- * authoritative NXDOMAIN. */
+ * authoritative NXDOMAIN with the zone SOA in the authority section. */
 static int
-reply_acme(msg_t *m, acme_t *acme, name_t *query)
+reply_acme(msg_t *m, acme_t *acme, name_t *query, name_t *tld)
 {
 	size_t i;
 
 	for (i = 0; i < acme->used; i++) {
 		if (name_eq(query, acme->cache[i].subject)) {
-			reply_txt(m, acme->cache[i].token);
-			return 0;
+			return reply_txt(m, acme->cache[i].token);
 		}
 	}
 
-	reply(m, REPLY_NXDOMAIN);
-	return 0;
+	return reply_soa(m, query, tld, 1, F_NXDOMAIN);
 }
 
 /*
  * The wildcard echo: decode the IPv4 address embedded in the name and
- * answer with it as an A record.  A name that doesn't encode a valid
- * address gets an authoritative NXDOMAIN. */
+ * answer with it as an A record.  An in-zone name that doesn't encode a
+ * valid address gets an authoritative NXDOMAIN (with SOA); reply_soa()
+ * downgrades to REFUSED for a name outside our zone. */
 static int
 reply_magic_a(msg_t *m, name_t *query, name_t *tld)
 {
@@ -1192,8 +1208,7 @@ reply_magic_a(msg_t *m, name_t *query, name_t *tld)
 	ip = name_ip(query, tld);
 	if (!ip || ip == BADIP) {
 		debugf("failed to extract IPv4 address from query; replying NXDOMAIN\n");
-		reply(m, REPLY_NXDOMAIN);
-		return 0;
+		return reply_soa(m, query, tld, 1, F_NXDOMAIN);
 	}
 
 	return reply_a(m, ip);
@@ -1682,14 +1697,14 @@ int main(int argc, char **argv)
 		switch (Q(qclass, qtype)) {
 		case Q_IN_SOA:
 			debugf("replying to IN SOA query\n");
-			rc = reply_soa(&msg, query, tld, 0);
-			if (rc != 0) NEXT;
+			rc = reply_soa(&msg, query, tld, 0, F_NOERROR);
+			if (rc != 0) reply_truncated(&msg);
 			goto reply;
 
 		case Q_IN_NS:
 			debugf("replying to IN NS query\n");
 			rc = reply_ns(&msg, query, tld, ns_replies, ns_idx);
-			if (rc != 0) NEXT;
+			if (rc != 0) reply_truncated(&msg);
 			goto reply;
 
 		case Q_IN_A:
@@ -1743,27 +1758,38 @@ int main(int argc, char **argv)
 			} else {
 				rc = reply_magic_a(&msg, query, tld);
 			}
-			if (rc != 0) NEXT;
+			if (rc != 0) reply_truncated(&msg);
 			goto reply;
 
 		case Q_IN_AAAA:
 			debugf("replying to IN AAAA query\n");
-			rc = reply_aaaa(&msg);
-			if (rc != 0) NEXT;
+			rc = reply_aaaa(&msg, query, tld);
+			if (rc != 0) reply_truncated(&msg);
 			goto reply;
 
 		case Q_IN_TXT:
 			/* The only TXT we serve is the ACME challenge token stored by
 			   a prior signed IN A setup query; any other TXT falls through
-			   to REFUSED. */
+			   to the NODATA/REFUSED default below. */
 			if (acme.enabled && name_begins(query, "_acme-challenge", tld)) {
-				rc = reply_acme(&msg, &acme, query);
-				if (rc != 0) NEXT;
+				rc = reply_acme(&msg, &acme, query, tld);
+				if (rc != 0) reply_truncated(&msg);
 				goto reply;
 			}
 			/* otherwise fall-through, treating TXT as unhandled */
 		default:
-			debugf("unhandled query type %s %s received (%04x); refusing\n",
+			/* For a query class we don't serve, REFUSE outright.  For an
+			   IN query of a type we don't carry, give a proper NODATA
+			   (NOERROR + SOA authority) when the name is in our zone --
+			   reply_soa() REFUSES automatically if it is not. */
+			if (qclass == Q_IN) {
+				debugf("unhandled IN type %s (%04x); replying NODATA\n",
+					qtype_name(qtype), Q(qclass, qtype));
+				rc = reply_soa(&msg, query, tld, 1, F_NOERROR);
+				if (rc != 0) reply_truncated(&msg);
+				goto reply;
+			}
+			debugf("unhandled query class/type %s %s (%04x); refusing\n",
 				qclass_name(qclass), qtype_name(qtype), Q(qclass, qtype));
 			reply(&msg, REPLY_REFUSED);
 			goto reply;
