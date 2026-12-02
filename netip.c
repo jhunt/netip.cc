@@ -773,35 +773,6 @@ qtype_name(uint16_t t)
 	return known[t];
 }
 
-static int
-is_soa(const char *name, const char *base)
-{
-	size_t namelen, baselen, n;
-
-	namelen = strlen(name);
-	baselen = strlen(base);
-	if (namelen >= baselen
-	 && memcmp(name + namelen - baselen, base, baselen) == 0) {
-		return 1;
-	}
-	return 0;
-}
-
-static int
-is_ns(const char *name, const char *base)
-{
-	size_t namelen, baselen, n;
-
-	namelen = strlen(name);
-	baselen = strlen(base);
-	if (namelen == baselen + 4
-	 && name[0] == 'n' && name[1] == 's' && isdigit(name[2]) && name[3] == '.'
-	 && memcmp(name + namelen - baselen, base, baselen) == 0) {
-		return 1;
-	}
-	return 0;
-}
-
 /* Parse a bare decimal count of seconds (for --fresh), returning 0 on any
    non-digit so the caller can reject it. */
 static unsigned long
