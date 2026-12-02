@@ -17,9 +17,6 @@ base16.o: base16.h base16.c
 seal-test.o: seal.h base16.h seal.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DTESTER -c -o $@ seal.c
 
-acme: LDLIBS := -lsodium
-acme: acme.c base32.o base16.o seal.o
-
 assets: netip
 	@echo "Checking that VERSION was defined in the calling environment"
 	@test -n "$(VERSION)"
