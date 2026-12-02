@@ -11,6 +11,12 @@ base32.o: base32.h base32.c
 base16.o: base16.h base16.c
 	$(CC) -c -o $@ base16.c
 
+# A TESTER-flavored build of seal.o, with the deterministic (constant)
+# nonce compiled in for reproducible test output.  Kept as a separate
+# object so the production seal.o (random nonce) is never contaminated.
+seal-test.o: seal.h base16.h seal.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DTESTER -c -o $@ seal.c
+
 acme: LDLIBS := -lsodium
 acme: acme.c base32.o base16.o seal.o
 
@@ -67,7 +73,11 @@ fuzzy: fuzzy.o base16.o base32.o seal.o
 fuzzy.o: netip.c
 	afl-clang $(CFLAGS) -DFUZZ -c -o $@ $+
 
-tester: tester.o
+# The tester build links the deterministic-nonce seal-test.o (not the
+# production seal.o) so sealed output is reproducible, and needs libsodium
+# like the real server.
+tester: LDLIBS := -lsodium
+tester: tester.o base16.o base32.o seal-test.o
 tester.o: netip.c
 	$(CC) $(CFLAGS) -DTESTER -c -o $@ $+
 

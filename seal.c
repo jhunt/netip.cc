@@ -78,7 +78,14 @@ seal(char **nonce, char **sealed, unsigned long until, const char *text, size_t 
 
 	/* generate a random nonce (unencoded) */
 	randombytes_buf(_nonce, crypto_secretbox_NONCEBYTES);
+#ifdef TESTER
+	/* TESTING ONLY: pin the nonce to a constant (every byte = 42) so that
+	   seal() produces reproducible output for the test harness.  This is
+	   compiled in solely for -DTESTER builds and MUST NEVER ship in a
+	   release: reusing one nonce under one key defeats secretbox's
+	   security guarantees.  A normal build keeps the random nonce above. */
 	memset(_nonce, 42, crypto_secretbox_NONCEBYTES);
+#endif
 
 	/* encode the nonce under base-32 */
 	*nonce = malloc(ENCODED_NONCE_LEN);
