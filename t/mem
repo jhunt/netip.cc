@@ -1,28 +1,58 @@
 #!/bin/bash
+#
+# t/mem - memory/leak check.  Drive the TESTER build of netip under
+# valgrind with a burst of queries, then signal it to shut down cleanly so
+# valgrind can print its leak summary.
+#
+# We deliberately do NOT rely on the server processing an exact number of
+# datagrams: lossy, parallel UDP makes that count unpredictable, and the
+# old `--max 1000` approach would hang forever waiting for a 1000th packet
+# that never arrived.  Instead `--max` is just a large safety cap, and we
+# stop the server with SIGTERM once the load has been sent.
 
 NETIP_HOST=127.0.0.1
 NETIP_PORT=5653
-RC=0
+QUERIES=2000
 
-check() {
-  local name=$1
-  local want=$2
-
-  got=$(dig -p ${NETIP_PORT} +short ${name} @${NETIP_HOST})
-  if [[ $got != $want ]]; then
-    echo "FAIL - $name did not resolve to $want (got '$got')"
-    RC=1
-  else
-    echo "ok $name -> $want"
+# This harness needs valgrind and dig; skip (rather than hang/error) if
+# they are not available.
+for tool in valgrind dig; do
+  if ! command -v $tool >/dev/null 2>&1; then
+    echo "SKIP - t/mem requires '$tool' on your PATH"
+    exit 0
   fi
-}
+done
 
-make tester
-valgrind --leak-check=full \
-  ./tester -b "${NETIP_HOST}:${NETIP_PORT}" --max 1000 &
+make tester || exit 1
+
+# --max is only a safety cap; we terminate the server with SIGTERM below.
+valgrind --leak-check=full --error-exitcode=1 \
+  ./tester -b "${NETIP_HOST}:${NETIP_PORT}" --max 1000000 &
 NETIP_PID=$!
 
-pwgen 8 1000 | xargs -n1 -P100 -I/ dig +short @${NETIP_HOST} -p${NETIP_PORT} /.127.86.86.86.netip.cc >/dev/null
+# give valgrind + the server time to start and bind
+sleep 2
 
+# Fire a burst of distinct queries (no pwgen dependency).  Bounded
+# concurrency with a short per-query timeout means a dropped datagram
+# can't stall the sender, and distinct names exercise the name
+# parse/extract/echo allocation paths.
+seq 1 ${QUERIES} \
+  | xargs -n1 -P16 -I{} dig +short +tries=1 +time=1 \
+      @${NETIP_HOST} -p${NETIP_PORT} host{}.127.86.86.86.netip.cc \
+      >/dev/null 2>&1
+
+# Stop the server.  Its SIGTERM handler sets the shutdown flag; the
+# blocking recvfrom() returns EINTR (handlers are installed without
+# SA_RESTART), the loop breaks, and main() runs its cleanup and returns --
+# which is what lets valgrind produce a clean leak report.
+kill -TERM $NETIP_PID 2>/dev/null
 wait $NETIP_PID
+RC=$?
+
+if [[ $RC == 0 ]]; then
+	echo "ALL TESTS PASS"
+else
+	echo "FAIL - valgrind reported errors (exit $RC)"
+fi
 exit $RC
