@@ -1,0 +1,97 @@
+#!/bin/bash
+#
+# t/acme - exercise the signed ACME DNS-01 challenge flow end-to-end:
+#
+#   sign a token  ->  install it by resolving the magic A record  ->
+#   read it back as a TXT record  ->  confirm that forged (wrong-key) and
+#   stale (expired) setup queries are rejected.
+#
+# Set DEBUG=1 to also print each passing assertion.
+
+NETIP_HOST=127.0.0.1
+NETIP_PORT=5753
+DOMAIN=netip.cc
+SUBJECT=1.2.3.4.${DOMAIN}   # a CA queries _acme-challenge.$SUBJECT for its TXT
+RC=0
+
+if [[ ! -x ./netip ]]; then
+  echo "FAIL - ./netip is not built; run 'make netip' first" >&2
+  exit 1
+fi
+
+# A server key (shared with the signer) and a DIFFERENT key, used to prove
+# that a setup query signed with the wrong key is rejected.
+KEY=$(./netip --keygen)
+EVIL=$(./netip --keygen)
+
+# --- helpers --------------------------------------------------------------
+
+# sign $token for $SUBJECT with the given key and freshness (seconds),
+# printing the full _acme-challenge setup name (does not touch the server)
+sign() {
+  local key=$1 fresh=$2 token=$3
+  ./netip -k "$key" -f "$fresh" --token "$token" -d "$SUBJECT"
+}
+
+# resolve a name as IN A against the test server; resolving a signed
+# _acme-challenge setup name is what installs (or refreshes) the challenge
+resolve_a() {
+  dig -p ${NETIP_PORT} +short A "$1" @${NETIP_HOST}
+}
+
+# the TXT value currently served for _acme-challenge.$SUBJECT
+txt() {
+  dig -p ${NETIP_PORT} +short TXT _acme-challenge.${SUBJECT} @${NETIP_HOST}
+}
+
+# assert that $got equals $want, flagging the run on mismatch
+assert() {
+  local label=$1 got=$2 want=$3
+  if [[ $got != "$want" ]]; then
+    echo "FAIL - $label is '$got' (wanted '$want')"
+    RC=1
+  elif [[ -n $DEBUG ]]; then
+    echo "ok $label -> $want"
+  fi
+}
+
+# --- start a server with ACME enabled (via --key) -------------------------
+./netip -b "${NETIP_HOST}:${NETIP_PORT}" -d ${DOMAIN} -k "$KEY" >/dev/null 2>&1 &
+NETIP_PID=$!
+
+# --- the tests ------------------------------------------------------------
+
+# nothing installed yet: there is no challenge TXT to serve
+assert "initial TXT" "$(txt)" ''
+
+# a correctly-signed token installs, still answers the magic A (the IP
+# embedded in the name), and is then served as the challenge TXT
+name=$(sign "$KEY" 60 valid-token-one)
+assert "install returns magic A" "$(resolve_a "$name")" 1.2.3.4
+assert "TXT after install" "$(txt)" '"valid-token-one"'
+
+# re-signing for the same subject replaces the token in place
+name=$(sign "$KEY" 60 valid-token-two)
+resolve_a "$name" >/dev/null
+assert "TXT after refresh" "$(txt)" '"valid-token-two"'
+
+# a setup query signed with the WRONG key fails authentication and is
+# ignored; the previously installed token must survive
+name=$(sign "$EVIL" 60 forged-token)
+resolve_a "$name" >/dev/null
+assert "TXT survives forged setup" "$(txt)" '"valid-token-two"'
+
+# a correctly-signed but EXPIRED setup query fails the freshness check and
+# is ignored (this is the replay defence); the token must still survive
+name=$(sign "$KEY" 1 stale-token)
+sleep 2
+resolve_a "$name" >/dev/null
+assert "TXT survives expired setup" "$(txt)" '"valid-token-two"'
+
+# --- teardown -------------------------------------------------------------
+kill -TERM $NETIP_PID
+wait $NETIP_PID 2>/dev/null
+if [[ $RC == 0 ]]; then
+	echo "ALL TESTS PASS"
+fi
+exit $RC

@@ -255,7 +255,14 @@ Functional tests live in `t/`:
 - **`t/dig`** starts a server on a high port and checks a battery of
   `dig` lookups — the wildcard echo, the `ns*`/`www`/apex specials, SOA
   and NS answers, and a range of names that must *not* resolve.
+- **`t/acme`** exercises the signed ACME flow end-to-end: it generates a
+  key, starts a server with `--key`, then signs a token, installs it by
+  resolving the magic `A` record, reads it back as a TXT record, and
+  confirms that forged (wrong-key) and expired setup queries are rejected.
 - **`t/mem`** is the valgrind/leak harness described above.
+
+Each harness starts and stops its own server on its own high port, so
+they can be run independently; all require `dig` on your `PATH`.
 
 [afl]: https://github.com/google/AFL
 
