@@ -1,9 +1,18 @@
+/*
+ * base16.c - a small hex codec.  ALPHA maps a 4-bit nibble (0..15) to its
+ * hex character; LOOKUP is the reverse map, from an ASCII byte back to its
+ * nibble value (non-hex bytes map to 0).  Both can be re-pointed at a
+ * custom alphabet via b16a().  The ctap-based self-tests at the bottom are
+ * compiled only under -DO_TESTS.
+ */
 #include <stddef.h>
 #include <string.h>
 
 #include "base16.h"
 
+/* nibble (0..15) -> hex character */
 static char ALPHA[16] = "0123456789abcdef";
+/* ASCII byte -> nibble value; '0'..'9' and 'a'..'f' populated, rest 0 */
 static char LOOKUP[256] = {
 	   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
 	   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
@@ -23,6 +32,7 @@ static char LOOKUP[256] = {
 	   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
 };
 
+/* Install a custom 16-character alphabet, rebuilding both maps. */
 void b16a(const char *alpha) {
 	const char *c;
 	memset(LOOKUP, 0, sizeof(LOOKUP));
@@ -55,6 +65,8 @@ void b16a(const char *alpha) {
  */
 
 
+/* Encode `inlen` bytes of `src` as hex into `dst` (two chars per byte).
+   `dst` must have room for b16elen(inlen) chars; no NUL is written. */
 int
 b16e(char *dst, const char *src, size_t inlen)
 {
@@ -65,6 +77,8 @@ b16e(char *dst, const char *src, size_t inlen)
 	return 0;
 }
 
+/* Decode `inlen` hex chars of `src` into bytes in `dst`.  Returns 1 (and
+   decodes nothing) if `inlen` is odd, since hex comes in pairs. */
 int
 b16d(char *dst, const char *src, size_t inlen)
 {

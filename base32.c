@@ -1,11 +1,24 @@
+/*
+ * base32.c - a base32 codec.  base32 turns every 5 input bits into one
+ * output character, so 5 bytes (40 bits) map to exactly 8 characters.
+ * ALPHA maps a 5-bit group (0..31) to its character; LOOKUP is the
+ * reverse.  The big ASCII-art comment below spells out, bit by bit, how
+ * each group of 5 bytes is sliced into 8 five-bit chunks (and vice versa)
+ * -- that mapping is exactly what b32e()/b32d() implement, including the
+ * ragged tail handling for inputs that aren't a multiple of 5/8.  The
+ * ctap self-tests at the bottom are compiled only under -DO_TESTS.
+ */
 #include <stddef.h>
 #include <string.h>
 
 #include "base32.h"
 
+/* low 5 bits of any byte we shift in */
 #define MASK 0x1f
 
+/* 5-bit group (0..31) -> character */
 static char ALPHA[32] = "0123456789abcdefghijklmnopqrstuv";
+/* character -> 5-bit group value (unmapped bytes are 0) */
 static char LOOKUP[256] = {
 	   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
 	   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
@@ -25,6 +38,8 @@ static char LOOKUP[256] = {
 	   0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
 };
 
+/* Install a custom 32-character alphabet, rebuilding both maps.  netip
+   leaves the default "hex" alphabet in place. */
 void b32a(const char *alpha) {
 	const char *c;
 	memset(LOOKUP, 0, sizeof(LOOKUP));
@@ -92,6 +107,11 @@ void b32a(const char *alpha) {
  */
 
 
+/* Encode `inlen` bytes of `src` as base32 into `dst`.  Full 5-byte groups
+   are handled in the main loop; the trailing 1-4 bytes are zero-padded
+   through a stack buffer and emitted as the corresponding 2/4/5/7
+   characters.  `dst` must have room for b32elen(inlen) chars; no NUL is
+   written. */
 int
 b32e(char *dst, const char *src, size_t inlen)
 {
@@ -131,6 +151,10 @@ b32e(char *dst, const char *src, size_t inlen)
 	return 0;
 }
 
+/* Decode `inlen` base32 chars of `src` into bytes in `dst`.  Lengths
+   whose remainder mod 8 is 1, 3, or 6 can never arise from a valid
+   encoding, so they are rejected with a return of 1; the full 8-char
+   groups and any valid 2/4/5/7-char tail are decoded otherwise. */
 int
 b32d(char *dst, const char *src, size_t inlen)
 {

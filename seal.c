@@ -1,3 +1,22 @@
+/*
+ * seal.c - authenticated, time-limited "sealed" payloads
+ *
+ * This is a thin wrapper over libsodium's crypto_secretbox (XSalsa20 +
+ * Poly1305) used by the ACME feature.  A sealed blob is:
+ *
+ *     [ 40-bit "not after" deadline | caller's payload ]
+ *
+ * encrypted and authenticated under a shared secret key.  Because the
+ * ciphertext must survive a round trip through a DNS name, both the nonce
+ * and the sealed bytes are handed back base32-encoded (see base32.c).
+ *
+ * unseal() reverses the process: it decrypts and verifies the MAC (so a
+ * tampered or wrong-key blob is rejected), then checks that the deadline
+ * has not passed before returning the original payload.  Together these
+ * are what stop an attacker from publishing arbitrary ACME TXT records or
+ * replaying an old one.
+ */
+
 #include <string.h>
 #include <sodium.h>
 #include <errno.h>
@@ -7,11 +26,14 @@
 #include "seal.h"
 #include "base16.h"
 
+/* Initialize libsodium; must be called once before seal()/unseal(). */
 int seal_init()
 {
 	return sodium_init();
 }
 
+/* Generate a random secretbox key and return it hex-encoded (caller
+   frees).  This backs the `netip --keygen` tool. */
 char *
 seal_keygen()
 {
@@ -27,6 +49,12 @@ seal_keygen()
 	return encoded;
 }
 
+/*
+ * Seal `text` (of `len` bytes) under `key`, stamped to expire at the
+ * absolute epoch time `until`.  On success *nonce and *sealed are set to
+ * freshly-allocated, base32-encoded strings (caller frees both) and the
+ * return value is the length of *sealed; on failure -1 is returned and
+ * nothing is left allocated. */
 ssize_t
 seal(char **nonce, char **sealed, unsigned long until, const char *text, size_t len, const char *key)
 {
@@ -101,8 +129,16 @@ fail:
 	return -1;
 }
 
+/* Upper bound on a decoded sealed blob; also caps the on-stack buffer. */
 #define MAX_SEALED_BYTES 512
 
+/*
+ * Reverse seal(): base32-decode `nonce` and `sealed` (whose encoded
+ * length is `len`), decrypt and verify under `key`, check the embedded
+ * deadline against the current time, and return a freshly-allocated copy
+ * of the original payload (caller frees).  Returns NULL on any failure --
+ * bad length, failed MAC, wrong key, or an expired deadline -- so callers
+ * can treat NULL as "reject this request". */
 char *
 unseal(const char *nonce, char *sealed, size_t len, const char *key)
 {

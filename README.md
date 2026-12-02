@@ -4,37 +4,214 @@ netip.cc
     netip 1.2 - a fast, echo-response DNS server
     Copyright (c) James Hunt <james@niftylogic.com>
 
-    USAGE: ./netip [-b host:port] [-n base.tld]
+`netip` is a tiny, single-purpose authoritative DNS server. It has one
+headline trick: when you ask it for the `A` record of a name that spells
+out an IPv4 address, it hands that address straight back to you. There is
+no zone file and no database — **the answer is encoded in the question.**
 
-    OPTIONS:
+    $ dig +short 10.20.30.40.netip.cc
+    10.20.30.40
+
+    $ dig +short anything.you.like.10.20.30.40.netip.cc
+    10.20.30.40
+
+This makes `netip.cc` a convenient public [wildcard DNS][nip] service:
+any time you need a hostname that resolves to a specific IP (TLS SANs,
+vhost testing, split-horizon tricks, throwaway dev hostnames), just make
+one up in the form `whatever.$IP.netip.cc`.
+
+You can use the public resolver at `netip.cc`, or run your own instance
+for your own base domain, on your own servers.
+
+[nip]: https://en.wikipedia.org/wiki/Wildcard_DNS_record
+
+
+How it works
+------------
+
+For an `IN A` query, `netip` locates its **base domain** (`netip.cc` by
+default) as a suffix of the queried name, then reads the **four numeric
+labels immediately in front of it** as a dotted-quad:
+
+    a.b.c.d.e.f.g.h.i.j.k.l.10.20.30.40.netip.cc
+                            └──── the IP ────┘└ base ┘
+
+Everything to the left of those four octets is ignored, which is what
+lets you mint as many distinct-but-predictable names as you like. A name
+that does not encode a valid, routable address (non-numeric labels, an
+octet over 255, too few labels, `0.0.0.0`, or `255.255.255.255`) gets an
+authoritative `NXDOMAIN`.
+
+On top of that wildcard behaviour, `netip` answers just enough of the DNS
+protocol to be a well-behaved authority for its zone:
+
+| Query          | Behaviour                                                         |
+|----------------|-------------------------------------------------------------------|
+| `IN A`         | the wildcard IP echo (plus the special names below)               |
+| `IN AAAA`      | empty `NOERROR` — there is no IPv6 echo                           |
+| `IN SOA`       | the zone's SOA (also used as the authority for sub-names)         |
+| `IN NS`        | the zone's nameserver address(es)                                 |
+| `IN TXT`       | only `_acme-challenge` names (see **ACME** below); else `REFUSED` |
+| anything else  | `REFUSED`                                                         |
+
+### Special names
+
+A handful of names in the zone are not echoes:
+
+- **`me.$DOMAIN`** always resolves to the IP address of the client as the
+  server sees it — the source address of your DNS query. Handy for
+  figuring out your own egress/NAT address:
+
+      $ dig +short me.netip.cc
+      203.0.113.17
+
+- **`www.$DOMAIN`** and the **zone apex** (`$DOMAIN` itself) resolve to
+  the server's configured `A` answer(s) (see `-a`).
+
+- **`ns1.$DOMAIN` … `ns8.$DOMAIN`** resolve to the configured nameserver
+  address(es) (see `-n`).
+
+
+Usage
+-----
+
+    USAGE: ./netip [-b host:port] [-d base.tld] [options]
+
+    General options:
 
       -h, --help     Show the help screen
       -v, --version  Show version information
+
+    DNS Name Server options:
+
       -b, --bind     Host IP address and port to bind (UDP)
                      (defaults to 127.0.0.1:53)
-      -d, --domain   Toplevel domain to resolve for
+      -d, --domain   Top-level (base) domain to resolve for
                      (defaults to netip.cc)
-      -s, --serial   Set the SOA zone serial.  If set to '-',
-                     the current epoch timestamp is used (default)
+      -a             IP address(es) for answering IN A queries for
+                     www.$DOMAIN and the zone apex.  May be given more
+                     than once (up to 8); answers are round-robined.
+                     Defaults to the bind address.
+      -n, --ns       IP address(es) for answering IN NS queries, and the
+                     A records for ns1..nsN.$DOMAIN.  May be given more
+                     than once (up to 8).  Defaults to the bind address.
+      -s, --serial   Set the SOA zone serial.  If set to '-', the current
+                     epoch timestamp is used (the default).
 
-    netip does not daemonize; if you want to run it in the
-    background, you will need to arrange something yourself.
+    Key generation:
 
-    Error and warning messages will be printed to standard
-    error; statistics will go to standard output.
+      -K, --keygen   Generate a random key, hex-encode it, print it to
+                     standard output, and exit.
+
+    ACME token signing (see "ACME challenges" below):
+
+      -k, --key      Private key (hex-encoded) for validating ACME
+                     challenge-setup requests.
+      -t, --token    An ACME challenge token to encode with --key.  When
+                     given, netip prints the full signed query name
+                     (suffixed with --domain) and exits.
+      -f, --fresh    How long (in seconds) the signed query stays valid.
+                     Only meaningful with --token.  (defaults to 30)
+
+`netip` does **not** daemonize; if you want it in the background, arrange
+that yourself (a supervisor, `systemd`, a container, or a trailing `&`).
+
+Error and warning messages are printed to standard error; per-query
+statistics (including service time in microseconds) go to standard
+output.
+
+### Running your own instance
+
+Serve your own base domain on a public interface:
+
+    $ ./netip -d dns.example.com -b 198.51.100.10:53
+
+Delegate `dns.example.com` to that host (an `NS` record at your parent
+zone pointing at it), and `1.2.3.4.dns.example.com` will resolve to
+`1.2.3.4` for everyone.
+
+Give it explicit apex and nameserver addresses, round-robining two `A`
+answers for the apex:
+
+    $ ./netip -d dns.example.com -b 198.51.100.10:53 \
+              -a 198.51.100.10 -a 198.51.100.11 \
+              -n 198.51.100.10 -n 198.51.100.11
+
+
+ACME challenges
+---------------
+
+`netip` can satisfy an [ACME DNS-01][dns01] challenge (the kind
+Let's Encrypt uses to prove you control a domain) — but it has no
+management API. The *only* way to talk to it is to resolve a name. So it
+lets you **publish a `_acme-challenge` TXT record by resolving a specially
+crafted, cryptographically signed `A` record.**
+
+The signature (a libsodium `secretbox`, see `seal.c`) is what stops just
+anyone from setting TXT records on your zone, and an embedded expiry
+timestamp stops old setup queries from being replayed.
+
+[dns01]: https://letsencrypt.org/docs/challenge-types/#dns-01-challenge
+
+The flow has three steps:
+
+**1. Generate a shared key once**, and start the server with it:
+
+    $ KEY=$(./netip --keygen)
+    $ ./netip -d dns.example.com -b 198.51.100.10:53 --key "$KEY"
+
+**2. Sign the challenge token** your ACME client was issued. This does not
+touch the server; it just prints a DNS name and exits:
+
+    $ ./netip --key "$KEY" --fresh 120 \
+              --token "gfj9Xq...Rg85nM" \
+              --domain dns.example.com
+    _acme-challenge.<base32 nonce…>._.<base32 sealed…>._.dns.example.com
+
+**3. Resolve that name as an `A` record** against the running server. The
+server verifies the signature and freshness, remembers that the token
+belongs to `_acme-challenge.dns.example.com`, and still answers with a
+(magic) `A` record:
+
+    $ dig +short @198.51.100.10 "$(the name from step 2)"
+
+From then on, the ACME certificate authority's lookup succeeds:
+
+    $ dig +short TXT _acme-challenge.dns.example.com
+    "gfj9Xq...Rg85nM"
+
+The challenge cache holds up to 8192 live challenges; re-signing for the
+same subject updates its token in place.
+
+
+Building from source
+---------------------
+
+`netip` is plain C with a single external dependency: **[libsodium][ls]**
+(and its development headers). On Debian/Ubuntu that is
+`libsodium-dev`; on Alpine, `libsodium-dev`; on macOS, `brew install
+libsodium`.
+
+    $ make netip VERSION=1.2
+    $ ./netip --version
+
+The `VERSION` is compiled in via `-DVERSION=...`; it defaults to `(dev)`
+if you leave it unset.
+
+[ls]: https://libsodium.org
 
 
 Docker
 ------
 
-If you want to run this software via Docker (or your cgroups
-orchestrator of choice), we have an image for you!
+If you would rather run this via Docker (or your container orchestrator of
+choice), there is a published image:
 
     docker run -d --restart=always huntprod/netip.cc:1.2
 
-This will run a netip instance for the `netip.cc` domain, bound to
-the first non-loopback interface inside the container.  You
-probably want to forward the traffic back out:
+This runs a `netip` instance for the `netip.cc` domain, bound to the first
+non-loopback interface inside the container. You probably want to forward
+the traffic back out:
 
     docker run -d --restart=always \
                -p 53:53/udp \
@@ -42,8 +219,48 @@ probably want to forward the traffic back out:
 
 The following environment variables can be set via `-e`:
 
-- **BIND_IP** - The IP address to bind (via UDP/53) to and listen
-  for incoming DNS queries.
+- **BIND_IP** — The IP address to bind (via UDP/53) and listen on for
+  incoming DNS queries. If unset, the entrypoint autodetects the first
+  global address inside the container.
 
-- **DOMAIN** - The domain to serve; the `netip.cc` of
-  `a.b.c.d.netip.cc`; defaults accordingly.
+- **DOMAIN** — The domain to serve; the `netip.cc` of
+  `a.b.c.d.netip.cc`. Defaults accordingly.
+
+Any additional arguments are passed straight through to `netip`, so you
+can add `--key`, `-a`, `-n`, and friends on the `docker run` command line.
+
+There is also a small static web front-end (the landing page at
+`netip.cc`) built from `Dockerfile.web` / `nginx.conf` / `web/`.
+
+
+Testing, fuzzing, and debugging
+-------------------------------
+
+The `Makefile` understands a few extra targets built from the same
+`netip.c` source via compile-time flags:
+
+- **`make tester`** builds a `TESTER` variant that behaves like the real
+  server but exits after a fixed number of queries (`--max N`). It is used
+  by `t/mem`, which runs it under `valgrind` to check for leaks.
+
+- **`make fuzzy`** builds a `FUZZ` variant that reads a single datagram
+  from standard input instead of a socket, for use with
+  [`afl-fuzz`][afl]. `fuzz/run` wires this up.
+
+- Defining **`NETIP_DEBUG`** at compile time turns on verbose per-packet
+  diagnostics (hex dumps and decoded DNS headers) on standard error.
+
+Functional tests live in `t/`:
+
+- **`t/dig`** starts a server on a high port and checks a battery of
+  `dig` lookups — the wildcard echo, the `ns*`/`www`/apex specials, SOA
+  and NS answers, and a range of names that must *not* resolve.
+- **`t/mem`** is the valgrind/leak harness described above.
+
+[afl]: https://github.com/google/AFL
+
+
+License
+-------
+
+See [LICENSE](LICENSE).
