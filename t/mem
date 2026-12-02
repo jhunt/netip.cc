@@ -77,6 +77,12 @@ for i in 1 2 3; do
   dig_ "_acme-challenge.garbage${i}._.nope._.${DOMAIN}"
 done
 
+# a TRUNCATED nonce with an otherwise long-enough sealed blob: this gets
+# past unseal()'s length gate and reaches the nonce decode, so before the
+# strlen(nonce) == ENCODED_NONCE_LEN guard it read out of bounds (which
+# valgrind flags) -- now it is rejected cleanly.
+dig_ "_acme-challenge.aa._.aaaaaaaaaaaaaaaa._.9.9.9.9.${DOMAIN}"
+
 # --- stop the server.  Its SIGTERM handler sets the shutdown flag; the
 #     blocking recvfrom() returns EINTR (no SA_RESTART), the loop breaks,
 #     and main() runs its cleanup (including acme_free) and returns -- which

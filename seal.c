@@ -162,6 +162,11 @@ unseal(const char *nonce, char *sealed, size_t len, const char *key)
 	/* some length sanity checking */
 	if (b32dlen(len) < 6 || b32dlen(len) > MAX_SEALED_BYTES) goto fail;
 
+	/* The nonce must be exactly ENCODED_NONCE_LEN base32 characters:
+	   b32d() below reads that many unconditionally, so a short (e.g.
+	   attacker-truncated) nonce would otherwise be read out of bounds. */
+	if (strlen(nonce) != ENCODED_NONCE_LEN) goto fail;
+
 	/* decode the nonce */
 	b32d(_nonce, nonce, ENCODED_NONCE_LEN);
 

@@ -88,6 +88,14 @@ sleep 2
 resolve_a "$name" >/dev/null
 assert "TXT survives expired setup" "$(txt)" '"valid-token-two"'
 
+# a setup query with a TRUNCATED nonce (far shorter than a real encoded
+# nonce) but an otherwise plausible sealed blob must be rejected, not
+# misparsed.  This is the input that tripped an out-of-bounds read in
+# unseal() before it guarded strlen(nonce) == ENCODED_NONCE_LEN; the
+# installed token must survive.
+resolve_a "_acme-challenge.aa._.aaaaaaaaaaaaaaaa._.${SUBJECT}" >/dev/null
+assert "TXT survives short-nonce setup" "$(txt)" '"valid-token-two"'
+
 # --- teardown -------------------------------------------------------------
 kill -TERM $NETIP_PID
 wait $NETIP_PID 2>/dev/null
