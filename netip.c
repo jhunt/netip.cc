@@ -97,20 +97,23 @@
 #define Q_SOA     0x06
 #define Q_TXT     0x10
 
-/* (class << 8 | type) combinations, so the dispatch switch in main() can
-   branch on a single value.  See the Q() macro below. */
-#define Q_IN_A    0x0101
-#define Q_IN_AAAA 0x011c
-#define Q_IN_NS   0x0102
-#define Q_IN_SOA  0x0106
-#define Q_IN_TXT  0x0110
+/* Pack a (class, type) pair into one 32-bit value so the dispatch switch
+   in main() can branch on a single key.  Class goes in the high 16 bits
+   and type in the low 16 -- both QCLASS and QTYPE are 16-bit, so a narrower
+   shift (e.g. <<8) would let a type >= 256 (such as CAA, type 257) collide
+   with another class/type pair. */
+#define Q(c,t) (((uint32_t)(c) << 16) | (uint16_t)(t))
+
+/* (class, type) combinations the dispatch switch branches on. */
+#define Q_IN_A    Q(Q_IN, Q_A)
+#define Q_IN_AAAA Q(Q_IN, Q_AAAA)
+#define Q_IN_NS   Q(Q_IN, Q_NS)
+#define Q_IN_SOA  Q(Q_IN, Q_SOA)
+#define Q_IN_TXT  Q(Q_IN, Q_TXT)
 
 /* Sentinel returned by name_ip() when a name does not encode a valid,
    routable IPv4 address. */
 #define BADIP   ((ipv4_t)(0xffffff))
-
-/* Pack a (class, type) pair into one 16-bit value for the switch(). */
-#define Q(c,t) (((c) << 8) | (t))
 
 /* DNS label-length octets are unsigned; cast through unsigned char so a
    length of, say, 0x80 is not sign-extended into a huge/negative value. */
@@ -1783,13 +1786,13 @@ int main(int argc, char **argv)
 			   (NOERROR + SOA authority) when the name is in our zone --
 			   reply_soa() REFUSES automatically if it is not. */
 			if (qclass == Q_IN) {
-				debugf("unhandled IN type %s (%04x); replying NODATA\n",
+				debugf("unhandled IN type %s (%06x); replying NODATA\n",
 					qtype_name(qtype), Q(qclass, qtype));
 				rc = reply_soa(&msg, query, tld, 1, F_NOERROR);
 				if (rc != 0) reply_truncated(&msg);
 				goto reply;
 			}
-			debugf("unhandled query class/type %s %s (%04x); refusing\n",
+			debugf("unhandled query class/type %s %s (%06x); refusing\n",
 				qclass_name(qclass), qtype_name(qtype), Q(qclass, qtype));
 			reply(&msg, REPLY_REFUSED);
 			goto reply;

@@ -129,6 +129,7 @@ check IN MX   10.20.30.40.netip.cc  NODATA
 check IN MX   netip.cc              NODATA
 check IN SRV  netip.cc              NODATA
 check IN TXT  10.20.30.40.netip.cc  NODATA   # no --key, so not an ACME name
+check IN CAA  netip.cc              NODATA   # type 257: must not alias IN A
 
 # a class we do not serve -> REFUSED
 check CH TXT version.bind  REFUSED
