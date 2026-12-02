@@ -78,6 +78,11 @@ tester: tester.o base16.o base32.o seal-test.o
 tester.o: netip.c
 	$(CC) $(CFLAGS) -DTESTER -c -o $@ $+
 
+test:
+	./t/mem
+	./t/dig
+	./t/acme
+
 clean:
 	rm -f *.o
 	rm -f fuzzy netip
