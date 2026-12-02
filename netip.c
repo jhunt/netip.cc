@@ -1028,15 +1028,23 @@ reply_soa(msg_t *m, name_t *query, name_t *tld, int ns)
 /*
  * Emit the zone's NS records.  This only makes sense at the apex, so a
  * query for a sub-name (off != 0) is answered with an SOA authority
- * record instead.  At the apex we return two nameservers (ns1, ns2) in
- * the answer section plus their glue A records (both pointing at
- * `hostip`) in the additional section. */
+ * record instead.  At the apex we advertise exactly `n` nameservers
+ * (ns1..nsN, one per configured --ns address) in the answer section, each
+ * with its own glue A record in the additional section: nsK resolves to
+ * ns[K-1].  `n` is bounded by MAX_FIXED_ANSWER (8), so the label always
+ * fits "nsN" with a single-digit N.
+ *
+ * Every record's owner NAME, and each NS record's NSDNAME, is written as
+ * a compression pointer back to the apex at `off`, keeping the datagram
+ * small; we bail with -1 if a record would still overflow it. */
 static int
-reply_ns(msg_t *m, name_t *query, name_t *tld, ipv4_t hostip)
+reply_ns(msg_t *m, name_t *query, name_t *tld, ipv4_t *ns, int n)
 {
 	ssize_t off;
 	uint16_t rdlength;
 	uint32_t ttl = htonl(TTL);
+	int i;
+	char label[4] = "ns0"; /* label[2] is overwritten with '1'..'8' */
 
 	off = name_search(query, tld);
 	if (off < 0) {
@@ -1049,66 +1057,48 @@ reply_ns(msg_t *m, name_t *query, name_t *tld, ipv4_t hostip)
 		return reply_soa(m, query, tld, 1);
 
 	msg_prep_reply(m, F_AA);
-	m->an_count = htons(2);
-	m->ar_count = htons(2);
+	m->an_count = htons(n);
+	m->ar_count = htons(n);
 	msg_commit(m);
 
 	/*************************** NAMESERVER RECORDS */
-	rdlength = namelen("ns1") + 2; /* NSDNAME */
-	if (rdlength * 2 + m->len > DGRAM_MAX_SIZE)
-		return -1;
-	rdlength = htons(rdlength);
+	/* NSDNAME is the literal label "nsK" (namelen) plus a 2-byte pointer
+	   back to the apex; the fixed fields are TYPE+CLASS+TTL+RDLENGTH and
+	   the NAME is itself a 2-byte pointer. */
+	rdlength = namelen("ns1") + 2;
+	for (i = 0; i < n; i++) {
+		if (2 + 2 + 2 + 4 + 2 + rdlength + m->len > DGRAM_MAX_SIZE)
+			return -1;
+		label[2] = '1' + i;
 
-	/* IN NS ns1 */
-	msgref(m, off);         /* NAME       */
-	msg16(m, htons(Q_NS));  /* TYPE       */
-	msg16(m, htons(Q_IN));  /* CLASS      */
+		/* IN NS nsK */
+		msgref(m, off);             /* NAME      */
+		msg16(m, htons(Q_NS));      /* TYPE      */
+		msg16(m, htons(Q_IN));      /* CLASS     */
+		msg32(m, ttl);              /* TTL       */
+		msg16(m, htons(rdlength));  /* RDLENGTH  */
+		                            /* RDATA     */
+		msglabel(m, label);            /* NSDNAME */
+		msgref(m, off);
+	}
 
-	msg32(m, ttl);          /* TTL        */
-	msg16(m, rdlength);     /* RDLENGTH   */
-	                        /* RDATA      */
-	msglabel(m, "ns1");        /* NSDNAME */
-	msgref(m, off);
+	/****************************** ADDRESS (glue) RECORDS */
+	for (i = 0; i < n; i++) {
+		/* NAME here is the literal label "nsK" + a 2-byte pointer, then
+		   the fixed fields and a 4-byte address as RDATA. */
+		if ((namelen("ns1") + 2) + 2 + 2 + 4 + 2 + sizeof(ipv4_t) + m->len > DGRAM_MAX_SIZE)
+			return -1;
+		label[2] = '1' + i;
 
-	/* IN NS ns2 */
-	msgref(m, off);         /* NAME       */
-	msg16(m, htons(Q_NS));  /* TYPE       */
-	msg16(m, htons(Q_IN));  /* CLASS      */
-
-	msg32(m, ttl);          /* TTL        */
-	msg16(m, rdlength);     /* RDLENGTH   */
-	                        /* RDATA      */
-	msglabel(m, "ns2");        /* NSDNAME */
-	msgref(m, off);
-
-
-	/****************************** ADDRESS RECORDS */
-	rdlength = sizeof(hostip); /* ADDRESS */
-	if (rdlength * 2 + m->len > DGRAM_MAX_SIZE)
-		return -1;
-	rdlength = htons(rdlength);
-
-	/* IN A ns1 */
-	msglabel(m, "ns1");     /* NAME       */
-	msgref(m, off);
-	msg16(m, htons(Q_A));   /* TYPE       */
-	msg16(m, htons(Q_IN));  /* CLASS      */
-
-	msg32(m, ttl);          /* TTL        */
-	msg16(m, rdlength);     /* RDLENGTH   */
-	                        /* RDATA      */
-	msg32(m, hostip);          /* ADDRESS */
-
-	/* IN A ns2 */
-	msglabel(m, "ns2");     /* NAME       */
-	msgref(m, off);
-	msg16(m, htons(Q_A));   /* TYPE       */
-	msg16(m, htons(Q_IN));  /* CLASS      */
-
-	msg32(m, ttl);          /* TTL        */
-	msg16(m, rdlength);     /* RDLENGTH   */
-	                        /* RDATA      */
-	msg32(m, hostip);          /* ADDRESS */
+		/* IN A nsK */
+		msglabel(m, label);             /* NAME     */
+		msgref(m, off);
+		msg16(m, htons(Q_A));           /* TYPE     */
+		msg16(m, htons(Q_IN));          /* CLASS    */
+		msg32(m, ttl);                  /* TTL      */
+		msg16(m, htons(sizeof(ipv4_t)));/* RDLENGTH */
+		msg32(m, ns[i]);                /* ADDRESS  */
+	}
 
 	return 0;
 }
@@ -1315,7 +1305,7 @@ int main(int argc, char **argv)
 	       a_replies[MAX_FIXED_ANSWER],
 	       ns_replies[MAX_FIXED_ANSWER];
 	int port, a_idx = 0, ns_idx = 0,
-	    a_reply = 0, ns_reply = 0;
+	    a_reply = 0;
 #ifdef TESTER
 	int test_max = 0;
 #endif
@@ -1727,8 +1717,7 @@ int main(int argc, char **argv)
 
 		case Q_IN_NS:
 			debugf("replying to IN NS query\n");
-			rc = reply_a(&msg, ns_replies[ns_reply]);
-			ns_reply = (ns_reply + 1) % ns_idx;
+			rc = reply_ns(&msg, query, tld, ns_replies, ns_idx);
 			if (rc != 0) NEXT;
 			goto reply;
 

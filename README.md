@@ -50,7 +50,7 @@ protocol to be a well-behaved authority for its zone:
 | `IN A`         | the wildcard IP echo (plus the special names below)               |
 | `IN AAAA`      | empty `NOERROR` — there is no IPv6 echo                           |
 | `IN SOA`       | the zone's SOA (also used as the authority for sub-names)         |
-| `IN NS`        | the zone's nameserver address(es)                                 |
+| `IN NS`        | the zone's `NS` records (`ns1`..`nsN`, one per `-n`) + glue       |
 | `IN TXT`       | only `_acme-challenge` names (see **ACME** below); else `REFUSED` |
 | anything else  | `REFUSED`                                                         |
 
@@ -92,9 +92,10 @@ Usage
                      www.$DOMAIN and the zone apex.  May be given more
                      than once (up to 8); answers are round-robined.
                      Defaults to the bind address.
-      -n, --ns       IP address(es) for answering IN NS queries, and the
-                     A records for ns1..nsN.$DOMAIN.  May be given more
-                     than once (up to 8).  Defaults to the bind address.
+      -n, --ns       IP address(es) that back the A records for
+                     ns1..nsN.$DOMAIN (one per address, up to 8), and the
+                     glue for the zone's NS answer.  Defaults to the bind
+                     address.
       -s, --serial   Set the SOA zone serial.  If set to '-', the current
                      epoch timestamp is used (the default).
 

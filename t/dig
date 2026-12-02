@@ -20,7 +20,10 @@ check() {
   fi
 }
 
-./netip -b "${NETIP_HOST}:${NETIP_PORT}" -s ${NETIP_SERIAL} >/dev/null 2>&1 &
+# Serve two nameserver addresses so that ns1/ns2 are a consistent,
+# resolvable pair matching the NS records the server advertises.
+./netip -b "${NETIP_HOST}:${NETIP_PORT}" -s ${NETIP_SERIAL} \
+        -n ${NETIP_HOST} -n ${NETIP_HOST} >/dev/null 2>&1 &
 NETIP_PID=$!
 
 check IN A 10.20.30.40.netip.cc 10.20.30.40
