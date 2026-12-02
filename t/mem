@@ -1,18 +1,26 @@
 #!/bin/bash
 #
-# t/mem - memory/leak check.  Drive the TESTER build of netip under
-# valgrind with a burst of queries, then signal it to shut down cleanly so
-# valgrind can print its leak summary.
+# t/mem - memory/leak check under valgrind.
 #
-# We deliberately do NOT rely on the server processing an exact number of
-# datagrams: lossy, parallel UDP makes that count unpredictable, and the
-# old `--max 1000` approach would hang forever waiting for a 1000th packet
-# that never arrived.  Instead `--max` is just a large safety cap, and we
-# stop the server with SIGTERM once the load has been sent.
+# Drives the TESTER build of netip with two bursts of traffic and then
+# signals it to shut down cleanly so valgrind can report:
+#
+#   phase 1 - the wildcard A echo (name parse/extract/echo paths)
+#   phase 2 - the signed ACME DNS-01 flow (seal/unseal, base16/base32,
+#             and the challenge-cache insert / in-place-update / reject
+#             allocation paths)
+#
+# We never rely on the server processing an exact number of datagrams:
+# lossy, parallel UDP makes that count unpredictable and the old
+# `--max 1000` approach would hang waiting for a packet that never came.
+# `--max` is only a large safety cap; we stop the server with SIGTERM.
 
 NETIP_HOST=127.0.0.1
 NETIP_PORT=5653
-QUERIES=2000
+DOMAIN=netip.cc
+QUERIES=1000       # wildcard-echo queries (phase 1)
+ACME_SUBJECTS=30   # distinct ACME subjects (phase 2)
+ACME_PASSES=2      # re-install each subject -> exercises in-place update
 
 # This harness needs valgrind and dig; skip (rather than hang/error) if
 # they are not available.
@@ -25,27 +33,54 @@ done
 
 make tester || exit 1
 
-# --max is only a safety cap; we terminate the server with SIGTERM below.
+# fire-and-forget query helper (we care about exercising the server, not
+# the answers); short timeout so a dropped datagram can't stall us.
+dig_() { dig +short +tries=1 +time=1 @${NETIP_HOST} -p${NETIP_PORT} "$@" >/dev/null 2>&1; }
+
+# an ACME key shared between the signer and the server
+KEY=$(./tester --keygen)
+
+# --max is only a safety cap; we terminate with SIGTERM below.  -k enables
+# ACME handling in the server.
 valgrind --leak-check=full --error-exitcode=1 \
-  ./tester -b "${NETIP_HOST}:${NETIP_PORT}" --max 1000000 &
+  ./tester -b "${NETIP_HOST}:${NETIP_PORT}" -d ${DOMAIN} -k "$KEY" --max 1000000 &
 NETIP_PID=$!
 
-# give valgrind + the server time to start and bind
-sleep 2
+sleep 2   # let valgrind + the server start and bind
 
-# Fire a burst of distinct queries (no pwgen dependency).  Bounded
-# concurrency with a short per-query timeout means a dropped datagram
-# can't stall the sender, and distinct names exercise the name
-# parse/extract/echo allocation paths.
+# --- phase 1: the wildcard A echo ----------------------------------------
+# distinct names exercise the name parse/extract/echo allocation paths
 seq 1 ${QUERIES} \
   | xargs -n1 -P16 -I{} dig +short +tries=1 +time=1 \
-      @${NETIP_HOST} -p${NETIP_PORT} host{}.127.86.86.86.netip.cc \
-      >/dev/null 2>&1
+      @${NETIP_HOST} -p${NETIP_PORT} host{}.127.86.86.86.netip.cc >/dev/null 2>&1
 
-# Stop the server.  Its SIGTERM handler sets the shutdown flag; the
-# blocking recvfrom() returns EINTR (handlers are installed without
-# SA_RESTART), the loop breaks, and main() runs its cleanup and returns --
-# which is what lets valgrind produce a clean leak report.
+# --- phase 2: the signed ACME DNS-01 flow --------------------------------
+# For each subject: sign a token with a separate (un-instrumented) `tester
+# --token` run, install it by resolving the signed A record (exercises
+# acme_save -> extract_delimited / unseal / name_parse), then read it back
+# as TXT.  Re-installing the same subject on a later pass exercises the
+# in-place cache update, which frees the previous subject name.
+p=1
+while [[ $p -le $ACME_PASSES ]]; do
+  for i in $(seq 1 ${ACME_SUBJECTS}); do
+    subject="${i}.0.0.1.${DOMAIN}"
+    name=$(./tester -k "$KEY" -f 300 --token "tok-${p}-${i}" -d "$subject")
+    dig_ "$name"                            # install (IN A, triggers acme_save)
+    dig_ TXT "_acme-challenge.${subject}"   # read it back (IN TXT, reply_acme)
+  done
+  p=$((p + 1))
+done
+
+# malformed _acme-challenge names exercise the decode-fails / reject path,
+# where acme_save must free its partial allocations and bail
+for i in 1 2 3; do
+  dig_ "_acme-challenge.garbage${i}._.nope._.${DOMAIN}"
+done
+
+# --- stop the server.  Its SIGTERM handler sets the shutdown flag; the
+#     blocking recvfrom() returns EINTR (no SA_RESTART), the loop breaks,
+#     and main() runs its cleanup (including acme_free) and returns -- which
+#     is what lets valgrind produce a clean leak report.
 kill -TERM $NETIP_PID 2>/dev/null
 wait $NETIP_PID
 RC=$?
