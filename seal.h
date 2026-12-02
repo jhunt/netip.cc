@@ -17,7 +17,9 @@ char * seal_keygen();            /* random key, hex-encoded (caller frees) */
 /* seal: encrypt+authenticate `text`, expiring at epoch `until`; returns
    the encoded length and sets *nonce/*sealed (caller frees), or -1. */
 ssize_t seal(char **nonce, char **sealed, unsigned long until, const char *text, size_t len, const char *key);
-/* unseal: verify+decrypt; returns the payload (caller frees) or NULL. */
-char * unseal(const char *nonce, char *sealed, size_t len, const char *key);
+/* unseal: verify+decrypt; returns the payload (caller frees) or NULL.  If
+   `notafter` is non-NULL it receives the payload's embedded expiry (epoch
+   seconds) on success, so callers can honour the same deadline. */
+char * unseal(const char *nonce, char *sealed, size_t len, const char *key, unsigned long *notafter);
 
 #endif

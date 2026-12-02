@@ -147,7 +147,7 @@ fail:
  * bad length, failed MAC, wrong key, or an expired deadline -- so callers
  * can treat NULL as "reject this request". */
 char *
-unseal(const char *nonce, char *sealed, size_t len, const char *key)
+unseal(const char *nonce, char *sealed, size_t len, const char *key, unsigned long *notafter_out)
 {
 	char *text = NULL;
 	char buf[MAX_SEALED_BYTES];
@@ -194,6 +194,7 @@ unseal(const char *nonce, char *sealed, size_t len, const char *key)
 		errno = EINVAL;
 		goto fail;
 	}
+	if (notafter_out) *notafter_out = notafter;
 
 	/* extract the original payload */
 	text = malloc(len-5+1);

@@ -112,6 +112,8 @@ Usage
                      given, netip prints the full signed query name
                      (suffixed with --domain) and exits.
       -f, --fresh    How long (in seconds) the signed query stays valid.
+                     This also bounds how long the published TXT is served:
+                     the installed challenge ages out at the same deadline.
                      Only meaningful with --token.  (defaults to 30)
 
 `netip` does **not** daemonize; if you want it in the background, arrange
@@ -181,8 +183,13 @@ From then on, the ACME certificate authority's lookup succeeds:
     $ dig +short TXT _acme-challenge.dns.example.com
     "gfj9Xq...Rg85nM"
 
-The challenge cache holds up to 8192 live challenges; re-signing for the
-same subject updates its token in place.
+Challenges **stack**: signing a second, different token for the same
+subject publishes *both* TXT values (what a wildcard-plus-apex certificate
+needs), and an `IN TXT` query returns every live token for the name. Each
+challenge ages out on its own at the expiry baked into its setup query (the
+`--fresh` deadline), and re-signing an identical token simply refreshes that
+deadline. The cache holds up to 8192 live challenges; once full, the entry
+nearest its own expiry is evicted first.
 
 ### acme.sh integration
 

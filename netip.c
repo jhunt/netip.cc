@@ -214,30 +214,33 @@ typedef struct {
 #define MAX_TOKEN_BYTES  255
 #define MAX_CHALLENGES  8192
 
-/* One cached ACME challenge: the TXT value (token) to serve for `subject`
-   (the _acme-challenge.<domain> name that an ACME CA will query). */
+/* One cached ACME challenge: a TXT value (token) to serve for `subject`
+   (the _acme-challenge.<domain> name that an ACME CA will query) until the
+   epoch `notafter` deadline carried in its signed setup query.  Several
+   challenges may share a subject -- they stack and are all served until
+   each ages out.  A slot with subject==NULL is empty. */
 typedef struct {
-	char     token[MAX_TOKEN_BYTES]; /* 0-terminated */
-	name_t  *subject;
+	char          token[MAX_TOKEN_BYTES]; /* 0-terminated */
+	name_t       *subject;
+	unsigned long notafter;               /* epoch seconds; expiry */
 } challenge_t;
 
 /*
  * ACME state.  `enabled` is set once a --key is supplied; `key` is the
- * shared secret used to verify signed setup requests.  `cache` is a fixed
- * ring of challenges: `next` is the insertion point and `used` tracks how
- * many slots hold live entries, so once the ring fills the oldest
- * challenge is quietly overwritten. */
+ * shared secret used to verify signed setup requests.  `cache` holds the
+ * live (and recently-expired) challenges; `used` is a high-water mark of
+ * how many slots have ever been touched, bounding the scans.  Expired
+ * slots are reclaimed on insert, so the cache never needs a ring pointer. */
 typedef struct {
 	int  enabled;
 	char key[crypto_secretbox_KEYBYTES];
 
-	size_t        used; /* how many cache entries are valid?  */
-	size_t        next; /* where do we insert the next entry? */
+	size_t        used; /* high-water mark of touched slots */
 	challenge_t   cache[MAX_CHALLENGES];
 } acme_t;
 
 static void acme_save(acme_t *acme, name_t *query);
-static void acme_set(acme_t *acme, const char *token, const char *domain);
+static void acme_set(acme_t *acme, const char *token, const char *domain, unsigned long notafter);
 static void acme_free(acme_t *acme);
 
 /*********************************************************************/
@@ -546,7 +549,6 @@ acme_save(acme_t *acme, name_t *query)
 	     *nonce  = NULL,
 	     *sealed = NULL;
 	char *s, *a, *b;
-	time_t now = 0;
 	unsigned long notafter = 0;
 
 	a = s = name_string(query);
@@ -562,8 +564,9 @@ acme_save(acme_t *acme, name_t *query)
 	if (!sealed) goto done;
 	debugf("acme sealed payload is [%s]\n", sealed);
 
-	/* unseal and authenticate */
-	token = unseal(nonce, sealed, strlen(sealed), acme->key);
+	/* unseal and authenticate, recovering the embedded expiry so the
+	   served challenge honours the same deadline the setup query carried */
+	token = unseal(nonce, sealed, strlen(sealed), acme->key, &notafter);
 	if (!token) {
 		debugf("invalid acme signature\n");
 		goto done;
@@ -579,7 +582,7 @@ acme_save(acme_t *acme, name_t *query)
 	b = strchr(s, '.'); if (!b) goto done; b++;
 	memmove(b, a, strlen(a) + 1);
 	fprintf(stderr, "acme %s for %s\n", token, s);
-	acme_set(acme, token, s);
+	acme_set(acme, token, s, notafter);
 
 done:
 	free(s);
@@ -589,45 +592,70 @@ done:
 	return;
 }
 
-/* Write a token/subject pair into a specific cache slot, replacing any
-   previous subject held there. */
+/* Write a token/subject/expiry triple into a specific cache slot,
+   replacing any previous occupant. */
 static inline void
-acme_set_at(challenge_t *ch, const char *token, const char *domain)
+acme_set_at(challenge_t *ch, const char *token, const char *domain, unsigned long notafter)
 {
 	free(ch->subject);
 	ch->subject = name_parse(domain);
 	strncpy(ch->token, token, MAX_TOKEN_BYTES);
-	debugf("acme set %p %s -> %s\n", ch, domain, ch->token);
+	ch->notafter = notafter;
+	debugf("acme set %p %s -> %s (until %lu)\n", (void*)ch, domain, ch->token, notafter);
 }
 
 /*
- * Record `token` as the TXT value to serve for `domain`.  If we already
- * hold a challenge for that subject we update it in place (so re-running
- * certbot just refreshes the token); otherwise we drop it into the next
- * ring slot, wrapping around and marking the ring full once we reach
- * MAX_CHALLENGES. */
+ * Record `token` as a TXT value to serve for `domain`, expiring at the
+ * epoch `notafter`.  Tokens *stack*: a second challenge for the same
+ * subject with a different token is stored alongside the first (so, e.g.,
+ * a base domain and its wildcard can be validated at the same time), and
+ * every live token is served until it ages out.  Re-signing an identical
+ * (subject, token) just refreshes its deadline in place.  We reclaim an
+ * empty or already-expired slot before growing the cache, and only once it
+ * is genuinely full do we evict the entry nearest its own deadline. */
 static void
-acme_set(acme_t *acme, const char *token, const char *domain)
+acme_set(acme_t *acme, const char *token, const char *domain, unsigned long notafter)
 {
-	size_t i;
+	size_t i, slot = 0;
+	int found = 0;
 	name_t *q;
+	time_t now = time(NULL);
 
+	if (now < 0) now = 0;
 	q = name_parse(domain);
+
+	/* refresh an identical (subject, token) challenge in place */
 	for (i = 0; i < acme->used; i++) {
-		if (name_eq(q, acme->cache[i].subject)) {
-			acme_set_at(&acme->cache[i], token, domain);
+		challenge_t *ch = &acme->cache[i];
+		if (ch->subject && name_eq(q, ch->subject)
+		 && strncmp(ch->token, token, MAX_TOKEN_BYTES) == 0) {
+			ch->notafter = notafter;
 			goto done;
 		}
 	}
 
-	acme_set_at(&acme->cache[acme->next], token, domain);
-	acme->next++;
-	if (acme->next >= MAX_CHALLENGES) {
-		acme->next = 0;
-		acme->used = MAX_CHALLENGES;
-	} else {
-		acme->used++;
+	/* otherwise reclaim the first empty or expired slot in range... */
+	for (i = 0; i < acme->used; i++) {
+		challenge_t *ch = &acme->cache[i];
+		if (!ch->subject || ch->notafter <= (unsigned long)now) {
+			slot = i;
+			found = 1;
+			break;
+		}
 	}
+
+	/* ...else grow the cache, or (if full) evict the soonest-to-expire */
+	if (!found) {
+		if (acme->used < MAX_CHALLENGES) {
+			slot = acme->used++;
+		} else {
+			for (i = 1; i < acme->used; i++)
+				if (acme->cache[i].notafter < acme->cache[slot].notafter)
+					slot = i;
+		}
+	}
+
+	acme_set_at(&acme->cache[slot], token, domain, notafter);
 
 done:
 	free(q);
@@ -1145,57 +1173,78 @@ reply_a(msg_t *m, ipv4_t ip)
 }
 
 /*
- * Answer an IN TXT query with a single character-string.  Used to serve
- * stored ACME challenge tokens.  RDLENGTH covers the length octet plus
- * the text; the NAME is again a pointer to the question. */
-static int
-reply_txt(msg_t *m, const char *txt)
-{
-	uint16_t rdlength;
-	uint32_t ttl = htonl(TTL);
-
-	msg_prep_reply(m, F_AA);
-	m->qd_count = htons(1);
-	m->an_count = htons(1);
-	msg_commit(m);
-
-	debugf("txt is [%s]\n", txt);
-	hexdump(stderr, txt, strlen(txt)+1);
-	rdlength = strlen(txt) + 1; /* len-octet + data */
-
-	if (rdlength + m->len > DGRAM_MAX_SIZE)
-		return -1;
-	rdlength = htons(rdlength);
-
-	/* IN TXT <query> */
-	msgref(m, 0);           /* NAME      */
-	msg16(m, htons(Q_TXT)); /* TYPE      */
-	msg16(m, htons(Q_IN));  /* CLASS     */
-
-	msg32(m, ttl);          /* TTL       */
-	msg16(m, rdlength);     /* RDLENGTH  */
-	                        /* RDATA     */
-	msgtxt(m, txt);              /* TEXT */
-
-	return 0;
-}
-
-/*
- * Answer an IN TXT _acme-challenge query by looking the name up in the
- * challenge cache.  A hit serves the stored token as TXT; a miss is an
- * authoritative NXDOMAIN with the zone SOA in the authority section. */
+ * Answer an IN TXT _acme-challenge query from the challenge cache.  Every
+ * live (unexpired) token stored for the queried subject is served, each as
+ * its own TXT record stacked in the answer section, so several
+ * concurrently-signed challenges (e.g. a base domain and its wildcard)
+ * coexist until each ages out at its own deadline.  The RRset TTL is capped
+ * at the soonest of those deadlines so caching resolvers never hold the set
+ * past the point the server would.  No live token yields an authoritative,
+ * negatively-cacheable NXDOMAIN (SOA in the authority section).  If the
+ * stacked records would overflow the 512-octet datagram we serve what fits
+ * and set TC so the client knows to retry over TCP. */
 static int
 reply_acme(msg_t *m, acme_t *acme, name_t *query, name_t *tld)
 {
 	size_t i;
+	time_t now = time(NULL);
+	unsigned long soonest = 0;
+	uint32_t ttl;
+	uint16_t rdlength, count = 0;
 
+	if (now < 0) now = 0;
+
+	/* First pass: find the earliest deadline among live matches (and thus
+	   whether there is anything to serve at all). */
 	for (i = 0; i < acme->used; i++) {
-		if (name_eq(query, acme->cache[i].subject)) {
-			return reply_txt(m, acme->cache[i].token);
-		}
+		challenge_t *ch = &acme->cache[i];
+		if (!ch->subject || ch->notafter <= (unsigned long)now) continue;
+		if (!name_eq(query, ch->subject)) continue;
+		if (soonest == 0 || ch->notafter < soonest) soonest = ch->notafter;
 	}
 
-	return reply_soa(m, query, tld, 1, F_NXDOMAIN);
+	if (soonest == 0)
+		return reply_soa(m, query, tld, 1, F_NXDOMAIN);
+
+	/* Cap the RRset TTL at the soonest token's remaining lifetime, but
+	   never above the zone default nor below 1 second. */
+	{
+		unsigned long rem = soonest - (unsigned long)now;
+		if (rem > TTL) rem = TTL;
+		if (rem < 1)   rem = 1;
+		ttl = htonl(rem);
+	}
+
+	msg_prep_reply(m, F_AA);
+	m->qd_count = htons(1);
+	msg_commit(m);
+
+	/* Second pass: emit one TXT record per live match, stopping (with TC)
+	   if another record would not fit in the datagram. */
+	for (i = 0; i < acme->used; i++) {
+		challenge_t *ch = &acme->cache[i];
+		if (!ch->subject || ch->notafter <= (unsigned long)now) continue;
+		if (!name_eq(query, ch->subject)) continue;
+
+		rdlength = strlen(ch->token) + 1; /* len octet + text */
+		/* per-record overhead: NAME ptr(2)+TYPE(2)+CLASS(2)+TTL(4)+RDLENGTH(2) */
+		if (m->len + 12 + rdlength > DGRAM_MAX_SIZE) {
+			m->flags |= htons(F_TC);
+			break;
+		}
+
+		msgref(m, 0);               /* NAME      */
+		msg16(m, htons(Q_TXT));     /* TYPE      */
+		msg16(m, htons(Q_IN));      /* CLASS     */
+		msg32(m, ttl);              /* TTL       */
+		msg16(m, htons(rdlength));  /* RDLENGTH  */
+		msgtxt(m, ch->token);       /* RDATA     */
+		count++;
+	}
+
+	m->an_count = htons(count);
+	msg_commit(m);
+	return 0;
 }
 
 /*
@@ -1299,7 +1348,11 @@ int main(int argc, char **argv)
 	int test_max = 0;
 #endif
 
-	acme_t acme;
+	/* The challenge cache is a ~2MB fixed table; keep it out of main()'s
+	   stack frame (a 2MB+ frame risks overflow on small thread stacks and
+	   trips valgrind's stack-bounds heuristics) by giving it static storage.
+	   There is only ever one server instance, so a single table is fine. */
+	static acme_t acme;
 
 	struct timeval start, end;
 
@@ -1370,6 +1423,8 @@ int main(int argc, char **argv)
 			       "                 prints the full A record prefix, suffixed with\n"
 			       "                 the --domain value, and then exits.\n"
 			       "  -f, --fresh    How long (in seconds) should the query be valid?\n"
+			       "                 Also bounds how long the published TXT is served;\n"
+			       "                 the challenge ages out at the same deadline.\n"
 			       "                 Only makes sense with --token set.\n"
 			       "                 (defaults to 30)\n"
 			       "\n"

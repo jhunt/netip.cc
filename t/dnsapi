@@ -62,9 +62,11 @@ export NETIP_FRESH=60
 
 # --- helpers --------------------------------------------------------------
 
-# the TXT value the authoritative server currently serves for a subject
+# the TXT value(s) the authoritative server serves for a subject; tokens
+# stack, so sort and comma-join them for a stable multi-value comparison
 txt() {
-  dig -p ${NETIP_PORT} +short TXT "_acme-challenge.$1" @${NETIP_HOST}
+  dig -p ${NETIP_PORT} +short TXT "_acme-challenge.$1" @${NETIP_HOST} \
+    | sort | tr '\n' ',' | sed -e 's/,$//'
 }
 
 assert() {
@@ -97,15 +99,17 @@ dns_netip_add "_acme-challenge.1.2.3.4.${DOMAIN}" plugin-token-one
 assert "add return code" "$?" 0
 assert "TXT after add" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-one"'
 
-# re-adding for the same subject replaces the token in place
+# adding a second, different token for the same subject STACKS: the server
+# now serves both (this is how a base domain and its wildcard coexist)
 dns_netip_add "_acme-challenge.1.2.3.4.${DOMAIN}" plugin-token-two
 assert "re-add return code" "$?" 0
-assert "TXT after re-add" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-two"'
+assert "both tokens stack" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-one","plugin-token-two"'
 
-# removal is a documented no-op: it succeeds and leaves the token in place
+# removal is a documented no-op: it succeeds and leaves the tokens in place
+# (they age out on their own)
 dns_netip_rm "_acme-challenge.1.2.3.4.${DOMAIN}" plugin-token-two
 assert "rm return code" "$?" 0
-assert "TXT survives rm (no-op)" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-two"'
+assert "TXT survives rm (no-op)" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-one","plugin-token-two"'
 
 # a fulldomain that is NOT _acme-challenge.<name> must be loudly refused and
 # must NOT install anything (the subject assumption is violated)

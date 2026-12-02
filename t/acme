@@ -12,6 +12,7 @@ NETIP_HOST=127.0.0.1
 NETIP_PORT=5753
 DOMAIN=netip.cc
 SUBJECT=1.2.3.4.${DOMAIN}   # a CA queries _acme-challenge.$SUBJECT for its TXT
+SUBJECT2=5.6.7.8.${DOMAIN}  # a second subject, for the expiry test
 RC=0
 
 if [[ ! -x ./netip ]]; then
@@ -26,11 +27,12 @@ EVIL=$(./netip --keygen)
 
 # --- helpers --------------------------------------------------------------
 
-# sign $token for $SUBJECT with the given key and freshness (seconds),
-# printing the full _acme-challenge setup name (does not touch the server)
+# sign $token for a subject (default $SUBJECT) with the given key and
+# freshness (seconds), printing the full _acme-challenge setup name (does
+# not touch the server)
 sign() {
-  local key=$1 fresh=$2 token=$3
-  ./netip -k "$key" -f "$fresh" --token "$token" -d "$SUBJECT"
+  local key=$1 fresh=$2 token=$3 subj=${4:-$SUBJECT}
+  ./netip -k "$key" -f "$fresh" --token "$token" -d "$subj"
 }
 
 # resolve a name as IN A against the test server; resolving a signed
@@ -39,9 +41,11 @@ resolve_a() {
   dig -p ${NETIP_PORT} +short A "$1" @${NETIP_HOST}
 }
 
-# the TXT value currently served for _acme-challenge.$SUBJECT
+# the TXT value(s) currently served for _acme-challenge.$1 -- since tokens
+# stack, sort and comma-join them so multi-value answers compare stably
 txt() {
-  dig -p ${NETIP_PORT} +short TXT _acme-challenge.${SUBJECT} @${NETIP_HOST}
+  dig -p ${NETIP_PORT} +short TXT "_acme-challenge.$1" @${NETIP_HOST} \
+    | sort | tr '\n' ',' | sed -e 's/,$//'
 }
 
 # assert that $got equals $want, flagging the run on mismatch
@@ -62,39 +66,57 @@ NETIP_PID=$!
 # --- the tests ------------------------------------------------------------
 
 # nothing installed yet: there is no challenge TXT to serve
-assert "initial TXT" "$(txt)" ''
+assert "initial TXT" "$(txt "$SUBJECT")" ''
 
 # a correctly-signed token installs, still answers the magic A (the IP
 # embedded in the name), and is then served as the challenge TXT
 name=$(sign "$KEY" 60 valid-token-one)
 assert "install returns magic A" "$(resolve_a "$name")" 1.2.3.4
-assert "TXT after install" "$(txt)" '"valid-token-one"'
+assert "TXT after install" "$(txt "$SUBJECT")" '"valid-token-one"'
 
-# re-signing for the same subject replaces the token in place
+# a second, DIFFERENT token for the same subject STACKS alongside the first:
+# both are served (this is what lets a base domain and its wildcard validate
+# at the same time)
 name=$(sign "$KEY" 60 valid-token-two)
 resolve_a "$name" >/dev/null
-assert "TXT after refresh" "$(txt)" '"valid-token-two"'
+assert "both tokens stack" "$(txt "$SUBJECT")" '"valid-token-one","valid-token-two"'
+
+# re-signing an IDENTICAL (subject, token) refreshes it in place rather than
+# duplicating it: still exactly two tokens, not three
+name=$(sign "$KEY" 60 valid-token-two)
+resolve_a "$name" >/dev/null
+assert "identical re-sign dedupes" "$(txt "$SUBJECT")" '"valid-token-one","valid-token-two"'
 
 # a setup query signed with the WRONG key fails authentication and is
-# ignored; the previously installed token must survive
+# ignored; the installed tokens must survive unchanged
 name=$(sign "$EVIL" 60 forged-token)
 resolve_a "$name" >/dev/null
-assert "TXT survives forged setup" "$(txt)" '"valid-token-two"'
+assert "tokens survive forged setup" "$(txt "$SUBJECT")" '"valid-token-one","valid-token-two"'
 
 # a correctly-signed but EXPIRED setup query fails the freshness check and
-# is ignored (this is the replay defence); the token must still survive
+# is ignored (this is the replay defence); the tokens must still survive
 name=$(sign "$KEY" 1 stale-token)
 sleep 2
 resolve_a "$name" >/dev/null
-assert "TXT survives expired setup" "$(txt)" '"valid-token-two"'
+assert "tokens survive expired setup" "$(txt "$SUBJECT")" '"valid-token-one","valid-token-two"'
 
 # a setup query with a TRUNCATED nonce (far shorter than a real encoded
 # nonce) but an otherwise plausible sealed blob must be rejected, not
 # misparsed.  This is the input that tripped an out-of-bounds read in
 # unseal() before it guarded strlen(nonce) == ENCODED_NONCE_LEN; the
-# installed token must survive.
+# installed tokens must survive.
 resolve_a "_acme-challenge.aa._.aaaaaaaaaaaaaaaa._.${SUBJECT}" >/dev/null
-assert "TXT survives short-nonce setup" "$(txt)" '"valid-token-two"'
+assert "tokens survive short-nonce setup" "$(txt "$SUBJECT")" '"valid-token-one","valid-token-two"'
+
+# stacked tokens age out independently: on a fresh subject install a
+# short-lived (fresh 2s) and a long-lived (fresh 60s) token; both are served
+# at first, then after the short one's deadline passes only the long one
+# remains -- "both tokens, until the oldest expires out".
+name=$(sign "$KEY" 2  short-lived "$SUBJECT2"); resolve_a "$name" >/dev/null
+name=$(sign "$KEY" 60 long-lived  "$SUBJECT2"); resolve_a "$name" >/dev/null
+assert "both live before expiry" "$(txt "$SUBJECT2")" '"long-lived","short-lived"'
+sleep 3
+assert "oldest expired out"      "$(txt "$SUBJECT2")" '"long-lived"'
 
 # --- teardown -------------------------------------------------------------
 kill -TERM $NETIP_PID

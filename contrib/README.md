@@ -59,7 +59,7 @@ its account conf and reuses them on renewal.
 | `NETIP_KEY`    | yes      | —              | Hex shared secret, from `netip --keygen` (same as server `--key`). |
 | `NETIP_SERVER` | yes      | —              | Authoritative server to install against: `host` or `host:port`.|
 | `NETIP_BIN`    | no       | `netip` (PATH) | Path to the `netip` binary used for signing.                   |
-| `NETIP_FRESH`  | no       | `30`           | Seconds the signed setup query stays valid.                    |
+| `NETIP_FRESH`  | no       | `300`          | Seconds the challenge is valid: the setup-query replay window *and* how long the TXT is served before it ages out. Must exceed acme.sh's propagation wait plus the CA's validation time. |
 
 > **Security note:** `NETIP_KEY` is stored in plaintext in acme.sh's account
 > conf, like every other provider credential. Treat that file accordingly —
@@ -103,21 +103,25 @@ On `dns_netip_add _acme-challenge.1.2.3.4.netip.cc <token>` the plugin:
 4. **Reads the TXT back** off the authority to confirm the token is being
    served, failing fast if it is not.
 
-`dns_netip_rm` is a **logged no-op**: netip has no delete operation.
-Installed challenges live in a fixed-size ring buffer (8192 entries) and age
-out as new ones are installed or when the server restarts, so there is
-nothing to actively remove, and cleanup always "succeeds".
+`dns_netip_rm` is a **logged no-op**: netip has no delete operation. Each
+challenge carries the expiry from its signed setup query and ages out on its
+own `NETIP_FRESH` seconds after signing, so there is nothing to actively
+remove and cleanup always "succeeds".
 
 
 Limitations and gotchas
 -----------------------
 
-- **Wildcard + apex SANs clash.** A single cert covering both `example.com`
-  and `*.example.com` makes the CA look up **two** TXT values at the *same*
-  `_acme-challenge.example.com`. netip stores **one token per subject** and
-  re-signing replaces it in place, so the second install overwrites the
-  first and one of the two validations will fail. This is a netip limitation
-  the plugin cannot work around.
+- **Wildcard + apex SANs are supported.** A single cert covering both
+  `example.com` and `*.example.com` makes the CA look up **two** TXT values
+  at the *same* `_acme-challenge.example.com`. netip stacks tokens per
+  subject, so both installs coexist and both validations succeed. (Tokens
+  stack until each ages out; re-signing an identical token just refreshes
+  its deadline.)
+- **Record lifetime is `NETIP_FRESH`.** A challenge is served only until the
+  expiry baked into its setup query — `NETIP_FRESH` seconds after signing —
+  so this value must comfortably exceed acme.sh's DNS propagation wait plus
+  the CA's validation time, or the TXT will expire before the CA reads it.
 - **Clock skew vs. the freshness window.** The seal carries an absolute
   expiry (`now + NETIP_FRESH`) checked against the *server's* clock. If the
   acme.sh host and the server disagree, or there is real latency, raise

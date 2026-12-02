@@ -7,7 +7,7 @@ Options:
  NETIP_KEY Shared secretbox key (hex, from `netip --keygen`). Required.
  NETIP_SERVER Authoritative server to install the challenge on, host or host:port. Required.
  NETIP_BIN Path to the netip binary used for signing. Default: netip (on PATH).
- NETIP_FRESH Seconds the signed setup query stays valid. Default: 30.
+ NETIP_FRESH Seconds the challenge stays valid (setup-query replay window AND how long the TXT is served before it ages out). Default: 300.
 Issues: operator must share the zone secret with the acme.sh host
 '
 
@@ -106,10 +106,11 @@ dns_netip_add() {
 
 # Usage: dns_netip_rm  _acme-challenge.1.2.3.4.netip.cc  "token-value"
 #
-# netip has no delete operation.  Installed challenges live in a fixed-size
-# ring buffer (8192 entries) and simply age out as new ones are installed or
-# when the server restarts; there is nothing to actively remove.  We log and
-# succeed so acme.sh does not treat cleanup as a failure.
+# netip has no delete operation.  Each installed challenge carries the
+# expiry from its signed setup query and ages out on its own at that
+# deadline (NETIP_FRESH seconds after signing), so there is nothing to
+# actively remove.  We log and succeed so acme.sh does not treat cleanup as
+# a failure.
 dns_netip_rm() {
   fulldomain=$1
   txtvalue=$2
@@ -160,7 +161,11 @@ _netip_getconf() {
 
   # Defaults for the optional knobs.
   [ -n "$NETIP_BIN" ] || NETIP_BIN="netip"
-  [ -n "$NETIP_FRESH" ] || NETIP_FRESH="30"
+  # NETIP_FRESH now bounds both the setup-query replay window AND how long
+  # the installed TXT is served (it ages out at the signed deadline), so the
+  # default must comfortably exceed acme.sh's propagation wait plus the CA's
+  # validation time.
+  [ -n "$NETIP_FRESH" ] || NETIP_FRESH="300"
 
   if ! _exists "$NETIP_BIN"; then
     _err "netip binary '$NETIP_BIN' not found; set NETIP_BIN to its path."
