@@ -26,7 +26,7 @@ the running server. Two consequences fall out of that:
    `secretbox` seal of the token plus an expiry timestamp. The plugin
    therefore shells out to the `netip` binary's `--token` signer rather than
    trying to reimplement the crypto.
-2. **The acme.sh host must hold the zone's shared secret** (`NETIP_Key`, the
+2. **The acme.sh host must hold the zone's shared secret** (`NETIP_KEY`, the
    same key the server was started with via `--key`) and be able to reach the
    authoritative server over UDP/53. This is a different trust model from
    token-based providers — the host running acme.sh can set *any* TXT record
@@ -39,7 +39,7 @@ Requirements
 On the host that runs acme.sh:
 
 - The **`netip` binary** (for signing). Build it (`make netip`) or grab a
-  release binary, and point `NETIP_Bin` at it if it is not on `$PATH`.
+  release binary, and point `NETIP_BIN` at it if it is not on `$PATH`.
 - **`dig`** (from `bind9-dnsutils` / `bind-utils`) or **`drill`** (ldns), to
   send queries to the server.
 - Network reach to the authoritative netip server on **UDP/53** (or whatever
@@ -56,12 +56,12 @@ its account conf and reuses them on renewal.
 
 | Variable       | Required | Default        | Meaning                                                        |
 |----------------|----------|----------------|----------------------------------------------------------------|
-| `NETIP_Key`    | yes      | —              | Hex shared secret, from `netip --keygen` (same as server `--key`). |
-| `NETIP_Server` | yes      | —              | Authoritative server to install against: `host` or `host:port`.|
-| `NETIP_Bin`    | no       | `netip` (PATH) | Path to the `netip` binary used for signing.                   |
-| `NETIP_Fresh`  | no       | `30`           | Seconds the signed setup query stays valid.                    |
+| `NETIP_KEY`    | yes      | —              | Hex shared secret, from `netip --keygen` (same as server `--key`). |
+| `NETIP_SERVER` | yes      | —              | Authoritative server to install against: `host` or `host:port`.|
+| `NETIP_BIN`    | no       | `netip` (PATH) | Path to the `netip` binary used for signing.                   |
+| `NETIP_FRESH`  | no       | `30`           | Seconds the signed setup query stays valid.                    |
 
-> **Security note:** `NETIP_Key` is stored in plaintext in acme.sh's account
+> **Security note:** `NETIP_KEY` is stored in plaintext in acme.sh's account
 > conf, like every other provider credential. Treat that file accordingly —
 > here the key is the whole zone's write capability, not a scoped API token.
 
@@ -75,14 +75,14 @@ Copy the plugin into your acme.sh `dnsapi/` directory:
 
 Then configure and issue:
 
-    export NETIP_Key="$(netip --keygen)"   # the zone's shared secret
-    export NETIP_Server="198.51.100.10"    # or 198.51.100.10:5353
-    # export NETIP_Bin="/usr/local/bin/netip"   # if not on PATH
+    export NETIP_KEY="$(netip --keygen)"   # the zone's shared secret
+    export NETIP_SERVER="198.51.100.10"    # or 198.51.100.10:5353
+    # export NETIP_BIN="/usr/local/bin/netip"   # if not on PATH
 
     acme.sh --issue --dns dns_netip -d 1.2.3.4.netip.cc
 
-(`NETIP_Key` must be the same key the server was started with:
-`netip -d netip.cc -b 198.51.100.10:53 --key "$NETIP_Key"`.)
+(`NETIP_KEY` must be the same key the server was started with:
+`netip -d netip.cc -b 198.51.100.10:53 --key "$NETIP_KEY"`.)
 
 
 What it does, step by step
@@ -95,10 +95,10 @@ On `dns_netip_add _acme-challenge.1.2.3.4.netip.cc <token>` the plugin:
    it **refuses loudly and aborts** rather than guess a subject and install
    the token at the wrong name.
 2. Signs the token for that subject:
-   `netip -k "$NETIP_Key" -f "$NETIP_Fresh" --token "<token>" -d "<subject>"`,
+   `netip -k "$NETIP_KEY" -f "$NETIP_FRESH" --token "<token>" -d "<subject>"`,
    which prints a setup name shaped like
    `_acme-challenge.<nonce>._.<sealed>._.1.2.3.4.netip.cc`.
-3. **Resolves that name as `IN A`** directly against `NETIP_Server`, which is
+3. **Resolves that name as `IN A`** directly against `NETIP_SERVER`, which is
    what installs the challenge on the server.
 4. **Reads the TXT back** off the authority to confirm the token is being
    served, failing fast if it is not.
@@ -119,14 +119,14 @@ Limitations and gotchas
   first and one of the two validations will fail. This is a netip limitation
   the plugin cannot work around.
 - **Clock skew vs. the freshness window.** The seal carries an absolute
-  expiry (`now + NETIP_Fresh`) checked against the *server's* clock. If the
+  expiry (`now + NETIP_FRESH`) checked against the *server's* clock. If the
   acme.sh host and the server disagree, or there is real latency, raise
-  `NETIP_Fresh`.
+  `NETIP_FRESH`.
 - **Query the authority directly.** The plugin aims its queries straight at
-  `NETIP_Server` (`dig @host`), bypassing caches, so the install takes effect
+  `NETIP_SERVER` (`dig @host`), bypassing caches, so the install takes effect
   and the read-back verification is immediate. The CA, however, resolves via
   public DNS, so propagation still depends on the record's TTL (300s).
-- **Trust.** Any host with `NETIP_Key` can set arbitrary TXT records in the
+- **Trust.** Any host with `NETIP_KEY` can set arbitrary TXT records in the
   zone. Keep the key where you keep your other issuance secrets.
 
 

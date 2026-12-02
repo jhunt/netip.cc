@@ -55,10 +55,10 @@ _saveaccountconf_mutable() { return 0; }
 # --- configure the plugin via its env interface ---------------------------
 KEY=$(./netip --keygen)
 EVIL=$(./netip --keygen)
-export NETIP_Key="$KEY"
-export NETIP_Server="${NETIP_HOST}:${NETIP_PORT}"
-export NETIP_Bin=./netip
-export NETIP_Fresh=60
+export NETIP_KEY="$KEY"
+export NETIP_SERVER="${NETIP_HOST}:${NETIP_PORT}"
+export NETIP_BIN=./netip
+export NETIP_FRESH=60
 
 # --- helpers --------------------------------------------------------------
 
@@ -121,9 +121,31 @@ assert "bad-name installed nothing" "$(txt "bogus.${DOMAIN}")" ''
 
 # a correctly-formed but WRONG-KEY add fails: the sealed query is rejected by
 # the server, so the verification read-back finds no token and add returns 1
-NETIP_Key="$EVIL" dns_netip_add "_acme-challenge.5.6.7.8.${DOMAIN}" wrong-key-token >/dev/null 2>&1
+NETIP_KEY="$EVIL" dns_netip_add "_acme-challenge.5.6.7.8.${DOMAIN}" wrong-key-token >/dev/null 2>&1
 assert "wrong-key return code" "$?" 1
 assert "wrong-key installed nothing" "$(txt "5.6.7.8.${DOMAIN}")" ''
+
+# a malformed key is caught up front with a clear message, before signing
+nonhex=$(NETIP_KEY="ZZZ416311034c1e4a402b8cb4b30e32a4c8ef7870efbface69ad2fab5f644f92" \
+  dns_netip_add "_acme-challenge.9.9.9.9.${DOMAIN}" nonhex-token 2>&1)
+assert "non-hex key return code" "$?" 1
+if grep -q "NETIP_KEY contains non-hex" <<<"$nonhex"; then
+  [[ -n $DEBUG ]] && echo "ok non-hex key reported clearly"
+else
+  echo "FAIL - non-hex key did not report clearly; got: $nonhex"
+  RC=1
+fi
+assert "non-hex key installed nothing" "$(txt "9.9.9.9.${DOMAIN}")" ''
+
+shortkey=$(NETIP_KEY="deadbeef" \
+  dns_netip_add "_acme-challenge.8.8.8.8.${DOMAIN}" short-token 2>&1)
+assert "short key return code" "$?" 1
+if grep -q "must be exactly 64 hex" <<<"$shortkey"; then
+  [[ -n $DEBUG ]] && echo "ok short key reported clearly"
+else
+  echo "FAIL - short key did not report clearly; got: $shortkey"
+  RC=1
+fi
 
 # --- teardown -------------------------------------------------------------
 if [[ $RC == 0 ]]; then

@@ -4,10 +4,10 @@ dns_netip_info='netip.cc
 Site: netip.cc
 Docs: https://github.com/jameshunt/netip.cc#acme-challenges
 Options:
- NETIP_Key Shared secretbox key (hex, from `netip --keygen`). Required.
- NETIP_Server Authoritative server to install the challenge on, host or host:port. Required.
- NETIP_Bin Path to the netip binary used for signing. Default: netip (on PATH).
- NETIP_Fresh Seconds the signed setup query stays valid. Default: 30.
+ NETIP_KEY Shared secretbox key (hex, from `netip --keygen`). Required.
+ NETIP_SERVER Authoritative server to install the challenge on, host or host:port. Required.
+ NETIP_BIN Path to the netip binary used for signing. Default: netip (on PATH).
+ NETIP_FRESH Seconds the signed setup query stays valid. Default: 30.
 Issues: operator must share the zone secret with the acme.sh host
 '
 
@@ -54,21 +54,35 @@ dns_netip_add() {
   esac
   _debug subject "$_subject"
 
-  _debug "Signing token with $NETIP_Bin (fresh=${NETIP_Fresh}s)"
-  _setupname=$("$NETIP_Bin" -k "$NETIP_Key" -f "$NETIP_Fresh" \
-    --token "$txtvalue" -d "$_subject" 2>/dev/null)
-  if [ -z "$_setupname" ]; then
-    _err "netip --token signing failed (check NETIP_Key / NETIP_Bin)"
+  # Sign the token into a setup name.  Capture the signer's own output
+  # (stdout *and* stderr) so that when it fails we can show netip's actual
+  # complaint (bad key, bad --fresh, missing binary) instead of a useless
+  # generic message.  On success netip prints only the setup name.
+  _debug "Signing token with $NETIP_BIN (fresh=${NETIP_FRESH}s)"
+  _setupname=$("$NETIP_BIN" -k "$NETIP_KEY" -f "$NETIP_FRESH" \
+    --token "$txtvalue" -d "$_subject" 2>&1)
+  _signrc=$?
+  case "$_signrc:$_setupname" in
+  0:_acme-challenge.*)
+    : # signed cleanly
+    ;;
+  *)
+    _err "netip --token signing failed (exit $_signrc):"
+    _err "  ${_setupname:-<no output>}"
+    _err "NETIP_KEY must be the 64-hex-char string from 'netip --keygen',"
+    _err "matching the server's --key; NETIP_BIN ('$NETIP_BIN') must be a"
+    _err "netip new enough to support --token."
     return 1
-  fi
+    ;;
+  esac
   _debug setupname "$_setupname"
 
   # Resolving the signed name as IN A is what installs the challenge.  We must
   # aim the query straight at the authoritative server (bypassing caches), and
-  # do it promptly — the signature is only valid for NETIP_Fresh seconds.
-  _info "Installing challenge on $NETIP_Server"
+  # do it promptly — the signature is only valid for NETIP_FRESH seconds.
+  _info "Installing challenge on $NETIP_SERVER"
   if ! _netip_resolve A "$_setupname" >/dev/null; then
-    _err "Failed to send install query to $NETIP_Server"
+    _err "Failed to send install query to $NETIP_SERVER"
     return 1
   fi
 
@@ -83,7 +97,7 @@ dns_netip_add() {
   *)
     _err "Install query sent but authority is not serving the token."
     _err "Got: $_got"
-    _err "This often means the sealed query expired in flight (raise NETIP_Fresh),"
+    _err "This often means the sealed query expired in flight (raise NETIP_FRESH),"
     _err "the shared key does not match the server's --key, or UDP/53 was blocked."
     return 1
     ;;
@@ -110,49 +124,69 @@ dns_netip_rm() {
 
 # Load + validate configuration, persisting it to the account conf.
 _netip_getconf() {
-  NETIP_Key="${NETIP_Key:-$(_readaccountconf_mutable NETIP_Key)}"
-  NETIP_Server="${NETIP_Server:-$(_readaccountconf_mutable NETIP_Server)}"
-  NETIP_Bin="${NETIP_Bin:-$(_readaccountconf_mutable NETIP_Bin)}"
-  NETIP_Fresh="${NETIP_Fresh:-$(_readaccountconf_mutable NETIP_Fresh)}"
+  NETIP_KEY="${NETIP_KEY:-$(_readaccountconf_mutable NETIP_KEY)}"
+  NETIP_SERVER="${NETIP_SERVER:-$(_readaccountconf_mutable NETIP_SERVER)}"
+  NETIP_BIN="${NETIP_BIN:-$(_readaccountconf_mutable NETIP_BIN)}"
+  NETIP_FRESH="${NETIP_FRESH:-$(_readaccountconf_mutable NETIP_FRESH)}"
 
-  if [ -z "$NETIP_Key" ] || [ -z "$NETIP_Server" ]; then
-    NETIP_Key=""
-    NETIP_Server=""
-    _err "NETIP_Key and NETIP_Server must be set."
-    _err "  export NETIP_Key=\"\$(netip --keygen)\"   # the zone's shared secret"
-    _err "  export NETIP_Server=\"198.51.100.10\"      # or 198.51.100.10:5353"
+  if [ -z "$NETIP_KEY" ] || [ -z "$NETIP_SERVER" ]; then
+    NETIP_KEY=""
+    NETIP_SERVER=""
+    _err "NETIP_KEY and NETIP_SERVER must be set."
+    _err "  export NETIP_KEY=\"\$(netip --keygen)\"   # the zone's shared secret"
+    _err "  export NETIP_SERVER=\"198.51.100.10\"      # or 198.51.100.10:5353"
+    return 1
+  fi
+
+  # Strip any stray whitespace (trailing newline from a config file, a
+  # copy-paste space) so validation sees the key the way netip will.
+  NETIP_KEY=$(printf %s "$NETIP_KEY" | tr -d '[:space:]')
+
+  # netip's --key is exactly 64 hex characters (what `netip --keygen`
+  # prints).  Validate here so a malformed key fails with a clear message
+  # instead of an opaque signing error later.
+  case "$NETIP_KEY" in
+  *[!0-9A-Fa-f]*)
+    _err "NETIP_KEY contains non-hex characters; it must be the 64 hex-digit"
+    _err "key from 'netip --keygen' (the same value as the server's --key)."
+    return 1
+    ;;
+  esac
+  if [ "${#NETIP_KEY}" -ne 64 ]; then
+    _err "NETIP_KEY is ${#NETIP_KEY} characters; it must be exactly 64 hex"
+    _err "digits (from 'netip --keygen', matching the server's --key)."
     return 1
   fi
 
   # Defaults for the optional knobs.
-  [ -n "$NETIP_Bin" ] || NETIP_Bin="netip"
-  [ -n "$NETIP_Fresh" ] || NETIP_Fresh="30"
+  [ -n "$NETIP_BIN" ] || NETIP_BIN="netip"
+  [ -n "$NETIP_FRESH" ] || NETIP_FRESH="30"
 
-  if ! _exists "$NETIP_Bin"; then
-    _err "netip binary '$NETIP_Bin' not found; set NETIP_Bin to its path."
+  if ! _exists "$NETIP_BIN"; then
+    _err "netip binary '$NETIP_BIN' not found; set NETIP_BIN to its path."
     return 1
   fi
 
   # Pick a DNS query tool once.
   if _exists dig; then
-    NETIP_Dig="dig"
+    _netip_dig="dig"
   elif _exists drill; then
-    NETIP_Dig="drill"
+    _netip_dig="drill"
   else
     _err "Need 'dig' or 'drill' on PATH to talk to the netip server."
     return 1
   fi
 
   # Persist for subsequent runs / renewals.
-  _saveaccountconf_mutable NETIP_Key "$NETIP_Key"
-  _saveaccountconf_mutable NETIP_Server "$NETIP_Server"
-  _saveaccountconf_mutable NETIP_Bin "$NETIP_Bin"
-  _saveaccountconf_mutable NETIP_Fresh "$NETIP_Fresh"
+  _saveaccountconf_mutable NETIP_KEY "$NETIP_KEY"
+  _saveaccountconf_mutable NETIP_SERVER "$NETIP_SERVER"
+  _saveaccountconf_mutable NETIP_BIN "$NETIP_BIN"
+  _saveaccountconf_mutable NETIP_FRESH "$NETIP_FRESH"
 
-  # Split NETIP_Server into host + optional port for the query tool.
-  _netip_host=$(echo "$NETIP_Server" | cut -d: -f1)
-  case "$NETIP_Server" in
-  *:*) _netip_port=$(echo "$NETIP_Server" | cut -d: -f2) ;;
+  # Split NETIP_SERVER into host + optional port for the query tool.
+  _netip_host=$(echo "$NETIP_SERVER" | cut -d: -f1)
+  case "$NETIP_SERVER" in
+  *:*) _netip_port=$(echo "$NETIP_SERVER" | cut -d: -f2) ;;
   *) _netip_port=53 ;;
   esac
   _debug2 netip_host "$_netip_host"
@@ -164,7 +198,7 @@ _netip_getconf() {
 _netip_resolve() {
   _type=$1
   _name=$2
-  case "$NETIP_Dig" in
+  case "$_netip_dig" in
   dig)
     dig +short -p "$_netip_port" "$_type" "$_name" "@$_netip_host"
     ;;
