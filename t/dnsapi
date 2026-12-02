@@ -1,0 +1,132 @@
+#!/bin/bash
+#
+# t/dnsapi - exercise the acme.sh dnsapi plugin (contrib/dns_netip.sh)
+# against a live netip server on a high port.
+#
+# The plugin is normally sourced by acme.sh, which supplies a handful of
+# helper functions (_info, _err, _debug, _exists, _readaccountconf_mutable,
+# ...).  We stub those here, source the plugin, then drive its public
+# entrypoints exactly as acme.sh would:
+#
+#   dns_netip_add _acme-challenge.<subject> <token>   # install a challenge
+#   dns_netip_rm  _acme-challenge.<subject> <token>   # (a logged no-op)
+#
+# and confirm, by reading the TXT back off the authoritative server, that a
+# well-formed call installs the token, a refresh replaces it, removal is a
+# harmless no-op, a non-_acme-challenge name is loudly refused, and a
+# wrong-key call fails to install.
+#
+# Set DEBUG=1 to also print each passing assertion (and the plugin's own
+# _info/_debug chatter).
+
+NETIP_HOST=127.0.0.1
+NETIP_PORT=5853
+DOMAIN=netip.cc
+PLUGIN=./contrib/dns_netip.sh
+RC=0
+
+if [[ ! -x ./netip ]]; then
+  echo "FAIL - ./netip is not built; run 'make netip' first" >&2
+  exit 1
+fi
+if [[ ! -f $PLUGIN ]]; then
+  echo "FAIL - $PLUGIN not found" >&2
+  exit 1
+fi
+
+# --- acme.sh helper stubs (just enough for the plugin) --------------------
+# Logging goes to stderr so it never pollutes a function's captured stdout;
+# _info/_debug are quiet unless DEBUG is set, but _err is always loud (that
+# is what the "loudly refused" assertion below checks for).
+_info()  { [[ -n $DEBUG ]] && echo "[info]  $*" >&2; return 0; }
+_debug() { [[ -n $DEBUG ]] && echo "[debug] $*" >&2; return 0; }
+_debug2(){ [[ -n $DEBUG ]] && echo "[debug] $*" >&2; return 0; }
+_err()   { echo "[err]   $*" >&2; return 1; }
+_exists(){ command -v "$1" >/dev/null 2>&1; }
+# acme.sh persists config to its account conf; for the test we let the
+# environment be the single source of truth, so read is empty and save is a
+# no-op.
+_readaccountconf_mutable() { return 0; }
+_saveaccountconf_mutable() { return 0; }
+
+# shellcheck disable=SC1090
+. "$PLUGIN"
+
+# --- configure the plugin via its env interface ---------------------------
+KEY=$(./netip --keygen)
+EVIL=$(./netip --keygen)
+export NETIP_Key="$KEY"
+export NETIP_Server="${NETIP_HOST}:${NETIP_PORT}"
+export NETIP_Bin=./netip
+export NETIP_Fresh=60
+
+# --- helpers --------------------------------------------------------------
+
+# the TXT value the authoritative server currently serves for a subject
+txt() {
+  dig -p ${NETIP_PORT} +short TXT "_acme-challenge.$1" @${NETIP_HOST}
+}
+
+assert() {
+  local label=$1 got=$2 want=$3
+  if [[ $got != "$want" ]]; then
+    echo "FAIL - $label is '$got' (wanted '$want')"
+    RC=1
+  elif [[ -n $DEBUG ]]; then
+    echo "ok $label -> $want"
+  fi
+}
+
+# --- start a server with ACME enabled -------------------------------------
+./netip -b "${NETIP_HOST}:${NETIP_PORT}" -d ${DOMAIN} -k "$KEY" >/dev/null 2>&1 &
+NETIP_PID=$!
+trap 'kill -TERM $NETIP_PID 2>/dev/null; wait $NETIP_PID 2>/dev/null' EXIT
+
+# wait for the server to answer before driving the plugin
+for _ in $(seq 1 25); do
+  if dig -p ${NETIP_PORT} +short +time=1 +tries=1 SOA ${DOMAIN} @${NETIP_HOST} | grep -q .; then
+    break
+  fi
+  sleep 0.2
+done
+
+# --- the tests ------------------------------------------------------------
+
+# a well-formed add installs the token, verifiable as a TXT at the authority
+dns_netip_add "_acme-challenge.1.2.3.4.${DOMAIN}" plugin-token-one
+assert "add return code" "$?" 0
+assert "TXT after add" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-one"'
+
+# re-adding for the same subject replaces the token in place
+dns_netip_add "_acme-challenge.1.2.3.4.${DOMAIN}" plugin-token-two
+assert "re-add return code" "$?" 0
+assert "TXT after re-add" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-two"'
+
+# removal is a documented no-op: it succeeds and leaves the token in place
+dns_netip_rm "_acme-challenge.1.2.3.4.${DOMAIN}" plugin-token-two
+assert "rm return code" "$?" 0
+assert "TXT survives rm (no-op)" "$(txt "1.2.3.4.${DOMAIN}")" '"plugin-token-two"'
+
+# a fulldomain that is NOT _acme-challenge.<name> must be loudly refused and
+# must NOT install anything (the subject assumption is violated)
+warn=$(dns_netip_add "bogus.${DOMAIN}" should-not-install 2>&1)
+assert "bad-name return code" "$?" 1
+if grep -q "not '_acme-challenge" <<<"$warn"; then
+  [[ -n $DEBUG ]] && echo "ok bad-name warns loudly"
+else
+  echo "FAIL - bad-name did not emit the loud warning; got: $warn"
+  RC=1
+fi
+assert "bad-name installed nothing" "$(txt "bogus.${DOMAIN}")" ''
+
+# a correctly-formed but WRONG-KEY add fails: the sealed query is rejected by
+# the server, so the verification read-back finds no token and add returns 1
+NETIP_Key="$EVIL" dns_netip_add "_acme-challenge.5.6.7.8.${DOMAIN}" wrong-key-token >/dev/null 2>&1
+assert "wrong-key return code" "$?" 1
+assert "wrong-key installed nothing" "$(txt "5.6.7.8.${DOMAIN}")" ''
+
+# --- teardown -------------------------------------------------------------
+if [[ $RC == 0 ]]; then
+  echo "ALL TESTS PASS"
+fi
+exit $RC

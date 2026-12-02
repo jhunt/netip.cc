@@ -82,6 +82,7 @@ test:
 	./t/mem
 	./t/dig
 	./t/acme
+	./t/dnsapi
 
 clean:
 	rm -f *.o

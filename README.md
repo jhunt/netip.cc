@@ -184,6 +184,16 @@ From then on, the ACME certificate authority's lookup succeeds:
 The challenge cache holds up to 8192 live challenges; re-signing for the
 same subject updates its token in place.
 
+### acme.sh integration
+
+If you drive your certificates with [acme.sh][acmesh], the DNS-01 plugin in
+[`contrib/dns_netip.sh`](contrib/dns_netip.sh) wraps this flow (signing,
+installing, and verifying the challenge) behind the usual
+`acme.sh --issue --dns dns_netip` interface. See
+[`contrib/README.md`](contrib/README.md) for setup and caveats.
+
+[acmesh]: https://github.com/acmesh-official/acme.sh
+
 
 Building from source
 ---------------------
