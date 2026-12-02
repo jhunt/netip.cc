@@ -1374,7 +1374,7 @@ int main(int argc, char **argv)
 			       "          so it may not be as performant as you would like.\n"
 #endif
 			       "\n"
-			       "USAGE: %s [-b host:port] [-n base.tld]\n"
+			       "USAGE: %s [-b host:port] [-d base.tld]\n"
 			       "\n"
 			       "OPTIONS:\n"
 			       "\n"
